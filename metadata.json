@@ -1,0 +1,6 @@
+{
+  "name": "Studygether AI",
+  "description": "Mobile-first AI study workspace for students worldwide with homework help, study notes, quizzes, flashcards, exam preparation, and a personal student dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
