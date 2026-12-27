@@ -1,4 +1,4 @@
-import { auth } from './firebase';
+import { getAccessToken, getApiUrl } from './supabase';
 import type {
   BillingInterval,
   DifficultyLevel,
@@ -36,20 +36,19 @@ export class StudyApiError extends Error {
 }
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
+  const token = await getAccessToken();
+  if (!token) {
     throw new StudyApiError('Please sign in to use Studygether AI features.', 401, {
       code: 'AUTH_REQUIRED',
     });
   }
-  const token = await user.getIdToken();
   return {
     Authorization: `Bearer ${token}`,
   };
 }
 
 async function requestJson<T>(
-  url: string,
+  path: string,
   options: { method: 'GET' | 'POST'; body?: unknown }
 ): Promise<T> {
   const authHeaders = await getAuthHeaders();
@@ -58,7 +57,7 @@ async function requestJson<T>(
     ...(options.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
   };
 
-  const res = await fetch(url, {
+  const res = await fetch(getApiUrl(path), {
     method: options.method,
     headers,
     body: options.method === 'POST' ? JSON.stringify(options.body ?? {}) : undefined,
@@ -148,7 +147,7 @@ export function fetchSubscriptionStatus(): Promise<SubscriptionStatus> {
 }
 
 export async function fetchPricingCatalog(currency: string = 'USD'): Promise<PricingCatalogResponse> {
-  const res = await fetch(`/api/pricing?currency=${encodeURIComponent(currency)}`);
+  const res = await fetch(getApiUrl(`/api/pricing?currency=${encodeURIComponent(currency)}`));
   const data = await res.json().catch(() => null);
   if (!res.ok || !data) {
     throw new StudyApiError(

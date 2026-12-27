@@ -1,16 +1,14 @@
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  getServiceRoleSupabaseClient,
+  verifySupabaseBearerToken,
+  type VerifiedSupabaseUser,
+} from './supabaseAdmin.ts';
 import {
   getAllowedRoundingTolerance,
   getBaseUsdPrice,
   type BillingInterval,
 } from './fxService.ts';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 export type PlanTier = 'free' | 'premium';
 export type AllowanceType = 'lifetime' | 'monthly';
@@ -129,14 +127,12 @@ export interface PaymentRecord {
 interface StoredUserRecord {
   email?: string;
   plan: PlanTier;
-  planSource?: 'flutterwave' | 'admin' | null;
-  planUpdatedAt?: string;
-  planUpdatedBy?: string;
+  planSource?: 'flutterwave' | 'admin' | 'allowlist' | null;
+  planUpdatedAt?: string | null;
+  planUpdatedBy?: string | null;
   lifetimeUsed: number;
   dailyUsage: Record<string, number>;
-  // Billing-month usage buckets keyed by billingPeriodStart ISO (UTC)
   billingUsage: Record<string, number>;
-  // Paid subscription lifecycle (authoritative on server)
   billingInterval?: BillingInterval | null;
   subscriptionStatus?: SubscriptionLifecycle;
   subscriptionAnchorAt?: string | null;
@@ -148,41 +144,214 @@ interface StoredUserRecord {
   lastFailedAt?: string | null;
 }
 
-interface UsageStoreFile {
-  version: 3;
-  users: Record<string, StoredUserRecord>;
-  payments: Record<string, PaymentRecord>;
-  processedTransactions: Record<string, string>; // transactionId -> txRef
+export interface StoreOptions {
+  nowMs?: number;
+  supabaseClient?: SupabaseClient;
 }
 
-const DATA_DIR = path.resolve(__dirname, '..', '.data');
-const DEFAULT_STORE_PATH = path.join(DATA_DIR, 'usage-store.json');
+const SUBSCRIPTION_COLUMNS =
+  'user_id, email, plan, plan_source, plan_updated_at, plan_updated_by, lifetime_used, daily_usage, billing_usage, billing_interval, subscription_status, subscription_anchor_at, current_period_start, current_period_end, cancel_at_period_end, flutterwave_subscription_id, flutterwave_payment_plan_id, last_failed_at, created_at, updated_at';
 
-function loadFirebaseProjectId(): string {
-  const configPath = path.resolve(__dirname, '..', 'firebase-applet-config.json');
-  const raw = fs.readFileSync(configPath, 'utf8');
-  const parsed = JSON.parse(raw) as { projectId?: string };
-  if (!parsed.projectId || parsed.projectId === 'remixed-project-id') {
-    throw new Error('Firebase projectId is missing in firebase-applet-config.json');
-  }
-  return parsed.projectId;
+const PAYMENT_COLUMNS =
+  'tx_ref, user_id, email, provider, mode, plan_interval, base_currency, base_amount_usd, expected_currency, expected_amount, exchange_rate, payment_plan_id, status, transaction_id, flw_ref, paid_amount, paid_currency, failure_reason, period_start, period_end, is_renewal, created_at, updated_at, verified_at';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function verifyBearerToken(
+  authHeader: string | undefined
+): Promise<VerifiedSupabaseUser> {
+  return verifySupabaseBearerToken(authHeader);
 }
 
-// IAM-free Firebase Admin initialization strictly for verifyIdToken(token)
-const adminApp = getApps().length
-  ? getApp()
-  : initializeApp({ projectId: loadFirebaseProjectId() });
-const adminAuth = getAuth(adminApp);
+/**
+ * Returns the authoritative server-only Supabase service-role client (or an
+ * injected test client). Fails closed when SUPABASE_SERVICE_ROLE_KEY is unset
+ * so billing state never falls back to ephemeral local disk files.
+ */
+function requireBillingClient(options?: StoreOptions): SupabaseClient {
+  if (options?.supabaseClient) {
+    return options.supabaseClient;
+  }
+  const client = getServiceRoleSupabaseClient();
+  if (!client) {
+    throw new Error('BILLING_STORAGE_NOT_CONFIGURED');
+  }
+  return client;
+}
 
-export async function verifyBearerToken(authHeader: string | undefined): Promise<DecodedIdToken> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    throw new Error('AUTH_MISSING');
+function isBillingStorageError(err: unknown): boolean {
+  return err instanceof Error && err.message === 'BILLING_STORAGE_NOT_CONFIGURED';
+}
+
+export { isBillingStorageError };
+
+function isUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: string }).code;
+  const message = String((err as { message?: string }).message || '');
+  return code === '23505' || /duplicate key value violates unique constraint/i.test(message);
+}
+
+function parseUsageMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) {
+      result[k] = Math.floor(n);
+    }
   }
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    throw new Error('AUTH_MISSING');
-  }
-  return adminAuth.verifyIdToken(token);
+  return result;
+}
+
+function mapSubscriptionRow(row: Record<string, any>): StoredUserRecord {
+  const daily = parseUsageMap(row.daily_usage);
+  const billing = parseUsageMap(row.billing_usage);
+  const plan: PlanTier = row.plan === 'premium' ? 'premium' : 'free';
+  const rawSource = row.plan_source;
+  const planSource: 'flutterwave' | 'admin' | 'allowlist' | null =
+    rawSource === 'flutterwave' || rawSource === 'admin' || rawSource === 'allowlist'
+      ? rawSource
+      : plan === 'premium'
+      ? 'admin'
+      : null;
+  const rawStatus = row.subscription_status;
+  const subscriptionStatus: SubscriptionLifecycle =
+    rawStatus === 'free' ||
+    rawStatus === 'active' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'past_due' ||
+    rawStatus === 'expired' ||
+    rawStatus === 'manual'
+      ? rawStatus
+      : plan === 'premium'
+      ? 'manual'
+      : 'free';
+
+  const lifetimeRaw = Number(row.lifetime_used);
+  return {
+    email: typeof row.email === 'string' ? row.email : '',
+    plan,
+    planSource,
+    planUpdatedAt: typeof row.plan_updated_at === 'string' ? row.plan_updated_at : null,
+    planUpdatedBy: typeof row.plan_updated_by === 'string' ? row.plan_updated_by : null,
+    lifetimeUsed: Number.isFinite(lifetimeRaw) && lifetimeRaw >= 0 ? Math.floor(lifetimeRaw) : 0,
+    dailyUsage: daily,
+    billingUsage: billing,
+    billingInterval:
+      row.billing_interval === 'monthly' || row.billing_interval === 'yearly'
+        ? row.billing_interval
+        : null,
+    subscriptionStatus,
+    subscriptionAnchorAt:
+      typeof row.subscription_anchor_at === 'string' ? row.subscription_anchor_at : null,
+    currentPeriodStart:
+      typeof row.current_period_start === 'string' ? row.current_period_start : null,
+    currentPeriodEnd:
+      typeof row.current_period_end === 'string' ? row.current_period_end : null,
+    cancelAtPeriodEnd: Boolean(row.cancel_at_period_end),
+    flutterwaveSubscriptionId:
+      typeof row.flutterwave_subscription_id === 'string'
+        ? row.flutterwave_subscription_id
+        : null,
+    flutterwavePaymentPlanId:
+      typeof row.flutterwave_payment_plan_id === 'string'
+        ? row.flutterwave_payment_plan_id
+        : null,
+    lastFailedAt: typeof row.last_failed_at === 'string' ? row.last_failed_at : null,
+  };
+}
+
+function toSubscriptionDbPayload(uid: string, rec: StoredUserRecord): Record<string, unknown> {
+  return {
+    user_id: uid,
+    email: (rec.email || '').trim().toLowerCase().slice(0, 160),
+    plan: rec.plan,
+    plan_source: rec.planSource ?? null,
+    plan_updated_at: rec.planUpdatedAt ?? null,
+    plan_updated_by: rec.planUpdatedBy ?? null,
+    lifetime_used: Math.max(0, Math.floor(rec.lifetimeUsed || 0)),
+    daily_usage: rec.dailyUsage || {},
+    billing_usage: rec.billingUsage || {},
+    billing_interval: rec.billingInterval ?? null,
+    subscription_status: rec.subscriptionStatus || 'free',
+    subscription_anchor_at: rec.subscriptionAnchorAt ?? null,
+    current_period_start: rec.currentPeriodStart ?? null,
+    current_period_end: rec.currentPeriodEnd ?? null,
+    cancel_at_period_end: Boolean(rec.cancelAtPeriodEnd),
+    flutterwave_subscription_id: rec.flutterwaveSubscriptionId ?? null,
+    flutterwave_payment_plan_id: rec.flutterwavePaymentPlanId ?? null,
+    last_failed_at: rec.lastFailedAt ?? null,
+  };
+}
+
+function mapPaymentRow(row: Record<string, any>): PaymentRecord {
+  const interval: BillingInterval = row.plan_interval === 'yearly' ? 'yearly' : 'monthly';
+  const rawStatus = row.status;
+  const status: PaymentRecord['status'] =
+    rawStatus === 'successful' ||
+    rawStatus === 'failed' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'pending'
+      ? rawStatus
+      : 'pending';
+
+  return {
+    txRef: String(row.tx_ref),
+    uid: String(row.user_id),
+    email: String(row.email || ''),
+    provider: 'flutterwave',
+    mode: 'test',
+    planInterval: interval,
+    baseCurrency: 'USD',
+    baseAmountUsd: Number(row.base_amount_usd ?? getBaseUsdPrice(interval)),
+    expectedCurrency: String(row.expected_currency || 'USD').toUpperCase(),
+    expectedAmount: Number(row.expected_amount ?? 0),
+    exchangeRate: Number(row.exchange_rate ?? 1),
+    paymentPlanId: row.payment_plan_id ? String(row.payment_plan_id) : undefined,
+    status,
+    transactionId: row.transaction_id ? String(row.transaction_id) : undefined,
+    flwRef: row.flw_ref ? String(row.flw_ref) : undefined,
+    paidAmount:
+      row.paid_amount !== null && row.paid_amount !== undefined
+        ? Number(row.paid_amount)
+        : undefined,
+    paidCurrency: row.paid_currency ? String(row.paid_currency).toUpperCase() : undefined,
+    failureReason: row.failure_reason ? String(row.failure_reason) : undefined,
+    periodStart: row.period_start ? String(row.period_start) : undefined,
+    periodEnd: row.period_end ? String(row.period_end) : undefined,
+    isRenewal: Boolean(row.is_renewal),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || new Date().toISOString()),
+    verifiedAt: row.verified_at ? String(row.verified_at) : undefined,
+  };
+}
+
+function toPaymentDbPayload(payment: PaymentRecord): Record<string, unknown> {
+  return {
+    tx_ref: payment.txRef,
+    user_id: payment.uid,
+    email: (payment.email || '').trim().toLowerCase().slice(0, 160),
+    provider: 'flutterwave',
+    mode: 'test',
+    plan_interval: payment.planInterval,
+    base_currency: 'USD',
+    base_amount_usd: payment.baseAmountUsd,
+    expected_currency: payment.expectedCurrency.toUpperCase(),
+    expected_amount: payment.expectedAmount,
+    exchange_rate: payment.exchangeRate,
+    payment_plan_id: payment.paymentPlanId ?? null,
+    status: payment.status,
+    transaction_id: payment.transactionId ?? null,
+    flw_ref: payment.flwRef ?? null,
+    paid_amount: payment.paidAmount ?? null,
+    paid_currency: payment.paidCurrency ?? null,
+    failure_reason: payment.failureReason ?? null,
+    period_start: payment.periodStart ?? null,
+    period_end: payment.periodEnd ?? null,
+    is_renewal: Boolean(payment.isRenewal),
+    verified_at: payment.verifiedAt ?? null,
+  };
 }
 
 function parseEmailSet(envVal: string | undefined): Set<string> {
@@ -265,7 +434,6 @@ export function computeBillingMonthWindow(
     };
   }
 
-  // Advance month-by-month (bounded safely to 2400 months / 200 years)
   while (winEnd.getTime() <= nowMs && offset < 2400) {
     offset += 1;
     winStart = winEnd;
@@ -277,17 +445,6 @@ export function computeBillingMonthWindow(
     endIso: winEnd.toISOString(),
     key: winStart.toISOString(),
   };
-}
-
-function sumDailyUsage(dailyUsage: Record<string, number> | undefined): number {
-  if (!dailyUsage || typeof dailyUsage !== 'object') return 0;
-  let sum = 0;
-  for (const val of Object.values(dailyUsage)) {
-    if (Number.isFinite(val) && val > 0) {
-      sum += Math.floor(val);
-    }
-  }
-  return sum;
 }
 
 function pruneOldDailyUsage(dailyUsage: Record<string, number>, nowMs: number): Record<string, number> {
@@ -316,96 +473,7 @@ function pruneOldBillingUsage(
   return pruned;
 }
 
-const cachedStores = new Map<string, UsageStoreFile>();
-
-function readStore(storePath: string = DEFAULT_STORE_PATH): UsageStoreFile {
-  const cached = cachedStores.get(storePath);
-  if (cached) return cached;
-  try {
-    if (fs.existsSync(storePath)) {
-      const raw = fs.readFileSync(storePath, 'utf8');
-      const parsed = JSON.parse(raw) as {
-        version?: number;
-        users?: Record<string, Partial<StoredUserRecord>>;
-        payments?: Record<string, PaymentRecord>;
-        processedTransactions?: Record<string, string>;
-      };
-      if (parsed && typeof parsed.users === 'object' && parsed.users !== null) {
-        const users: Record<string, StoredUserRecord> = {};
-        for (const [uid, rec] of Object.entries(parsed.users)) {
-          const daily = rec.dailyUsage && typeof rec.dailyUsage === 'object' ? rec.dailyUsage : {};
-          const billing =
-            rec.billingUsage && typeof rec.billingUsage === 'object' ? rec.billingUsage : {};
-          const migratedLifetime = Math.max(
-            Number.isFinite(rec.lifetimeUsed) ? Math.floor(rec.lifetimeUsed as number) : 0,
-            sumDailyUsage(daily)
-          );
-          const plan: PlanTier = rec.plan === 'premium' ? 'premium' : 'free';
-          const inferredSource =
-            rec.planSource !== undefined
-              ? rec.planSource
-              : plan === 'premium'
-              ? 'admin'
-              : null;
-          users[uid] = {
-            email: typeof rec.email === 'string' ? rec.email : undefined,
-            plan,
-            planSource: inferredSource,
-            planUpdatedAt: rec.planUpdatedAt,
-            planUpdatedBy: rec.planUpdatedBy,
-            lifetimeUsed: migratedLifetime,
-            dailyUsage: daily,
-            billingUsage: billing,
-            billingInterval:
-              rec.billingInterval === 'monthly' || rec.billingInterval === 'yearly'
-                ? rec.billingInterval
-                : null,
-            subscriptionStatus: rec.subscriptionStatus || (plan === 'premium' ? 'manual' : 'free'),
-            subscriptionAnchorAt: rec.subscriptionAnchorAt ?? rec.planUpdatedAt ?? null,
-            currentPeriodStart: rec.currentPeriodStart ?? null,
-            currentPeriodEnd: rec.currentPeriodEnd ?? null,
-            cancelAtPeriodEnd: Boolean(rec.cancelAtPeriodEnd),
-            flutterwaveSubscriptionId: rec.flutterwaveSubscriptionId ?? null,
-            flutterwavePaymentPlanId: rec.flutterwavePaymentPlanId ?? null,
-            lastFailedAt: rec.lastFailedAt ?? null,
-          };
-        }
-        const loaded: UsageStoreFile = {
-          version: 3,
-          users,
-          payments:
-            parsed.payments && typeof parsed.payments === 'object' ? parsed.payments : {},
-          processedTransactions:
-            parsed.processedTransactions && typeof parsed.processedTransactions === 'object'
-              ? parsed.processedTransactions
-              : {},
-        };
-        cachedStores.set(storePath, loaded);
-        return loaded;
-      }
-    }
-  } catch (err) {
-    console.error('Could not read usage store, starting fresh:', err);
-  }
-  const fresh: UsageStoreFile = {
-    version: 3,
-    users: {},
-    payments: {},
-    processedTransactions: {},
-  };
-  cachedStores.set(storePath, fresh);
-  return fresh;
-}
-
-function persistStore(store: UsageStoreFile, storePath: string = DEFAULT_STORE_PATH): void {
-  const dir = path.dirname(storePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${storePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, storePath);
-}
-
-// Per-user async mutex prevents duplicate/concurrent sessions from racing past limits
+// Per-user/ledger async mutex reduces race conditions on concurrent requests in this process
 const userLocks = new Map<string, Promise<unknown>>();
 export async function withUserLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = userLocks.get(key) || Promise.resolve();
@@ -425,31 +493,14 @@ export async function withUserLock<T>(key: string, fn: () => Promise<T>): Promis
   }
 }
 
-function getOrCreateRecord(store: UsageStoreFile, uid: string, email?: string): StoredUserRecord {
-  const existing = store.users[uid];
-  const cleanEmail = email ? email.trim().toLowerCase().slice(0, 160) : undefined;
-  if (existing) {
-    if (cleanEmail && existing.email !== cleanEmail) {
-      existing.email = cleanEmail;
-    }
-    if (!existing.dailyUsage || typeof existing.dailyUsage !== 'object') {
-      existing.dailyUsage = {};
-    }
-    if (!existing.billingUsage || typeof existing.billingUsage !== 'object') {
-      existing.billingUsage = {};
-    }
-    if (!Number.isFinite(existing.lifetimeUsed) || existing.lifetimeUsed < 0) {
-      existing.lifetimeUsed = sumDailyUsage(existing.dailyUsage);
-    }
-    if (existing.plan !== 'free' && existing.plan !== 'premium') {
-      existing.plan = 'free';
-    }
-    return existing;
-  }
-  const created: StoredUserRecord = {
+function createDefaultRecord(email?: string): StoredUserRecord {
+  const cleanEmail = email ? email.trim().toLowerCase().slice(0, 160) : '';
+  return {
     email: cleanEmail,
     plan: 'free',
     planSource: null,
+    planUpdatedAt: null,
+    planUpdatedBy: null,
     lifetimeUsed: 0,
     dailyUsage: {},
     billingUsage: {},
@@ -463,8 +514,73 @@ function getOrCreateRecord(store: UsageStoreFile, uid: string, email?: string): 
     flutterwavePaymentPlanId: null,
     lastFailedAt: null,
   };
-  store.users[uid] = created;
-  return created;
+}
+
+async function fetchSubscriptionRow(
+  client: SupabaseClient,
+  uid: string
+): Promise<StoredUserRecord | null> {
+  const { data, error } = await client
+    .from('subscriptions')
+    .select(SUBSCRIPTION_COLUMNS)
+    .eq('user_id', uid)
+    .maybeSingle();
+
+  if (error) {
+    throw error;
+  }
+  return data ? mapSubscriptionRow(data) : null;
+}
+
+async function getOrCreateDbRecord(
+  client: SupabaseClient,
+  uid: string,
+  email?: string
+): Promise<{ record: StoredUserRecord; created: boolean; emailChanged: boolean }> {
+  const cleanEmail = email ? email.trim().toLowerCase().slice(0, 160) : '';
+  const existing = await fetchSubscriptionRow(client, uid);
+  if (existing) {
+    const emailChanged = Boolean(cleanEmail && existing.email !== cleanEmail);
+    if (emailChanged) {
+      existing.email = cleanEmail;
+    }
+    return { record: existing, created: false, emailChanged };
+  }
+
+  const fresh = createDefaultRecord(cleanEmail);
+  const { error: insErr } = await client
+    .from('subscriptions')
+    .upsert(toSubscriptionDbPayload(uid, fresh), {
+      onConflict: 'user_id',
+      ignoreDuplicates: true,
+    });
+
+  if (insErr && !isUniqueViolation(insErr)) {
+    throw insErr;
+  }
+
+  const loaded = await fetchSubscriptionRow(client, uid);
+  if (loaded) {
+    const emailChanged = Boolean(cleanEmail && loaded.email !== cleanEmail);
+    if (emailChanged) {
+      loaded.email = cleanEmail;
+    }
+    return { record: loaded, created: false, emailChanged };
+  }
+  return { record: fresh, created: true, emailChanged: false };
+}
+
+async function saveDbRecord(
+  client: SupabaseClient,
+  uid: string,
+  record: StoredUserRecord
+): Promise<void> {
+  const { error } = await client
+    .from('subscriptions')
+    .upsert(toSubscriptionDbPayload(uid, record), { onConflict: 'user_id' });
+  if (error) {
+    throw error;
+  }
 }
 
 /**
@@ -506,11 +622,12 @@ function resolveEffectivePlan(
     return {
       plan: 'premium',
       provider: 'flutterwave',
-      lifecycle: record.subscriptionStatus === 'cancelled'
-        ? 'cancelled'
-        : record.subscriptionStatus === 'past_due'
-        ? 'past_due'
-        : 'active',
+      lifecycle:
+        record.subscriptionStatus === 'cancelled'
+          ? 'cancelled'
+          : record.subscriptionStatus === 'past_due'
+          ? 'past_due'
+          : 'active',
     };
   }
   if (record.plan === 'premium' && record.planSource === 'admin') {
@@ -591,26 +708,18 @@ function buildStatus(
   };
 }
 
-export interface StoreOptions {
-  storePath?: string;
-  nowMs?: number;
-}
-
 export async function getSubscriptionStatus(
   uid: string,
   email: string,
   options: StoreOptions = {}
 ): Promise<SubscriptionStatusPayload> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowMs = options.nowMs ?? Date.now();
   return withUserLock(uid, async () => {
-    const store = readStore(storePath);
-    const existed = Boolean(store.users[uid]);
-    const prevEmail = store.users[uid]?.email;
-    const record = getOrCreateRecord(store, uid, email);
+    const { record, emailChanged } = await getOrCreateDbRecord(client, uid, email);
     const expired = expireSubscriptionIfElapsed(record, nowMs);
-    if (!existed || expired || (email && prevEmail !== email.trim().toLowerCase())) {
-      persistStore(store, storePath);
+    if (expired || emailChanged) {
+      await saveDbRecord(client, uid, record);
     }
     return buildStatus(uid, email, record, nowMs);
   });
@@ -631,16 +740,17 @@ export async function checkAndReserveQuota(
   | { allowed: true; status: SubscriptionStatusPayload; reservation: QuotaReservation }
   | { allowed: false; status: SubscriptionStatusPayload }
 > {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowMs = options.nowMs ?? Date.now();
   return withUserLock(uid, async () => {
-    const store = readStore(storePath);
-    const record = getOrCreateRecord(store, uid, email);
+    const { record } = await getOrCreateDbRecord(client, uid, email);
     const expired = expireSubscriptionIfElapsed(record, nowMs);
     const status = buildStatus(uid, email, record, nowMs);
 
     if (status.remaining <= 0) {
-      if (expired) persistStore(store, storePath);
+      if (expired) {
+        await saveDbRecord(client, uid, record);
+      }
       return { allowed: false, status };
     }
 
@@ -664,7 +774,7 @@ export async function checkAndReserveQuota(
       chargedMonthly = true;
     }
 
-    persistStore(store, storePath);
+    await saveDbRecord(client, uid, record);
 
     return {
       allowed: true,
@@ -685,11 +795,10 @@ export async function refundQuota(
   reservation: QuotaReservation,
   options: StoreOptions = {}
 ): Promise<SubscriptionStatusPayload> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowMs = options.nowMs ?? Date.now();
   return withUserLock(uid, async () => {
-    const store = readStore(storePath);
-    const record = getOrCreateRecord(store, uid, email);
+    const { record } = await getOrCreateDbRecord(client, uid, email);
     let changed = false;
 
     if (reservation.chargedLifetime && record.lifetimeUsed > 0) {
@@ -715,7 +824,7 @@ export async function refundQuota(
     }
 
     if (changed) {
-      persistStore(store, storePath);
+      await saveDbRecord(client, uid, record);
     }
 
     return buildStatus(uid, email, record, nowMs);
@@ -737,11 +846,11 @@ export async function createPendingPayment(
   },
   options: StoreOptions = {}
 ): Promise<PaymentRecord> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
   return withUserLock('billing-ledger', async () => {
-    const store = readStore(storePath);
-    getOrCreateRecord(store, input.uid, input.email);
+    await getOrCreateDbRecord(client, input.uid, input.email);
+
     const record: PaymentRecord = {
       txRef: input.txRef,
       uid: input.uid,
@@ -759,9 +868,17 @@ export async function createPendingPayment(
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    store.payments[record.txRef] = record;
-    persistStore(store, storePath);
-    return record;
+
+    const { data, error } = await client
+      .from('payments')
+      .insert(toPaymentDbPayload(record))
+      .select(PAYMENT_COLUMNS)
+      .single();
+
+    if (error) {
+      throw error;
+    }
+    return data ? mapPaymentRow(data) : record;
   });
 }
 
@@ -769,9 +886,33 @@ export async function getPaymentByRef(
   txRef: string,
   options: StoreOptions = {}
 ): Promise<PaymentRecord | null> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
-  const store = readStore(storePath);
-  return store.payments[txRef] || null;
+  const client = requireBillingClient(options);
+  const { data, error } = await client
+    .from('payments')
+    .select(PAYMENT_COLUMNS)
+    .eq('tx_ref', txRef)
+    .maybeSingle();
+
+  if (error) {
+    throw error;
+  }
+  return data ? mapPaymentRow(data) : null;
+}
+
+async function getPaymentByTransactionId(
+  client: SupabaseClient,
+  transactionId: string
+): Promise<PaymentRecord | null> {
+  const { data, error } = await client
+    .from('payments')
+    .select(PAYMENT_COLUMNS)
+    .eq('transaction_id', transactionId)
+    .maybeSingle();
+
+  if (error) {
+    throw error;
+  }
+  return data ? mapPaymentRow(data) : null;
 }
 
 export async function applyVerifiedPaymentSuccess(
@@ -795,12 +936,11 @@ export async function applyVerifiedPaymentSuccess(
   payment?: PaymentRecord;
   subscription?: SubscriptionStatusPayload;
 }> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
   return withUserLock('billing-ledger', async () => {
-    const store = readStore(storePath);
     const cleanTxId = String(input.transactionId || '').trim();
     if (!cleanTxId) {
       return { outcome: 'rejected', reason: 'Missing transaction ID.' };
@@ -811,102 +951,129 @@ export async function applyVerifiedPaymentSuccess(
       return { outcome: 'rejected', reason: 'Transaction was not successful.' };
     }
 
-    // 2. Idempotency guard: never process the same Flutterwave transaction ID twice
-    if (store.processedTransactions[cleanTxId]) {
-      const priorRef = store.processedTransactions[cleanTxId];
-      const priorPayment = store.payments[priorRef];
-      const sub = priorPayment
-        ? buildStatus(
-            priorPayment.uid,
-            priorPayment.email,
-            getOrCreateRecord(store, priorPayment.uid, priorPayment.email),
-            nowMs
-          )
-        : undefined;
-      return { outcome: 'duplicate', payment: priorPayment, subscription: sub };
+    // 2. Database-level idempotency check (matches UNIQUE constraint on payments.transaction_id)
+    const priorByTxId = await getPaymentByTransactionId(client, cleanTxId);
+    if (priorByTxId && priorByTxId.status === 'successful') {
+      const { record: priorUser } = await getOrCreateDbRecord(client, priorByTxId.uid, priorByTxId.email);
+      return {
+        outcome: 'duplicate',
+        payment: priorByTxId,
+        subscription: buildStatus(priorByTxId.uid, priorByTxId.email, priorUser, nowMs),
+      };
     }
 
-    let payment = store.payments[input.txRef];
+    let payment = input.txRef ? await getPaymentByRef(input.txRef, { supabaseClient: client }) : null;
     let isRenewal = false;
+    let isNewRenewalRow = false;
+    let matchedUserRecord: StoredUserRecord | null = null;
+    let matchedUid: string | null = null;
 
     // 3. Support legitimate recurring renewal webhooks where Flutterwave generates a new tx_ref
     if (!payment) {
-      // Find matching existing Flutterwave subscriber strictly by email / paymentPlanId / metaUid
-      let matchedUid: string | null = null;
-      if (input.metaUid && store.users[input.metaUid]) {
-        matchedUid = input.metaUid;
-      } else if (input.customerEmail) {
-        const cleanEmail = input.customerEmail.trim().toLowerCase();
-        for (const [candidateUid, rec] of Object.entries(store.users)) {
-          if (
-            rec.email === cleanEmail &&
-            rec.planSource === 'flutterwave' &&
-            rec.billingInterval &&
-            (!input.paymentPlanId || rec.flutterwavePaymentPlanId === String(input.paymentPlanId))
-          ) {
-            matchedUid = candidateUid;
-            break;
-          }
+      if (input.metaUid && UUID_PATTERN.test(input.metaUid)) {
+        const candidate = await fetchSubscriptionRow(client, input.metaUid);
+        if (candidate) {
+          matchedUid = input.metaUid;
+          matchedUserRecord = candidate;
         }
       }
 
-      if (!matchedUid) {
+      if (!matchedUid && input.customerEmail) {
+        const cleanEmail = input.customerEmail.trim().toLowerCase();
+        let query = client
+          .from('subscriptions')
+          .select(SUBSCRIPTION_COLUMNS)
+          .eq('email', cleanEmail)
+          .eq('plan_source', 'flutterwave')
+          .not('billing_interval', 'is', null);
+
+        if (input.paymentPlanId) {
+          query = query.eq('flutterwave_payment_plan_id', String(input.paymentPlanId));
+        }
+
+        const { data: candidates, error: candErr } = await query.limit(1);
+        if (candErr) throw candErr;
+        if (Array.isArray(candidates) && candidates.length > 0) {
+          const row = candidates[0] as Record<string, any>;
+          matchedUid = String(row.user_id);
+          matchedUserRecord = mapSubscriptionRow(row);
+        }
+      }
+
+      if (!matchedUid || !matchedUserRecord) {
         return { outcome: 'rejected', reason: 'No matching pending checkout or subscription found.' };
       }
 
-      const matchedUser = store.users[matchedUid];
       const renewalInterval: BillingInterval =
-        input.metaInterval || matchedUser.billingInterval || 'monthly';
+        input.metaInterval || matchedUserRecord.billingInterval || 'monthly';
       const expectedUsd = getBaseUsdPrice(renewalInterval);
 
-      // Renewals must be paid at least in expected USD when currency is USD;
-      // otherwise match the prior paid currency & amount of that subscriber.
-      const priorSuccessful = Object.values(store.payments)
-        .filter((p) => p.uid === matchedUid && p.status === 'successful')
-        .sort((a, b) => Date.parse(b.verifiedAt || b.updatedAt) - Date.parse(a.verifiedAt || a.updatedAt))[0];
+      const { data: priorRows, error: priorErr } = await client
+        .from('payments')
+        .select(PAYMENT_COLUMNS)
+        .eq('user_id', matchedUid)
+        .eq('status', 'successful')
+        .order('verified_at', { ascending: false })
+        .limit(1);
+      if (priorErr) throw priorErr;
 
-      const expectedCurrency = priorSuccessful?.expectedCurrency || 'USD';
-      const expectedAmount = priorSuccessful?.expectedAmount || expectedUsd;
+      const priorSuccessful =
+        Array.isArray(priorRows) && priorRows.length > 0
+          ? mapPaymentRow(priorRows[0] as Record<string, any>)
+          : null;
 
       payment = {
         txRef: input.txRef || `renewal-${cleanTxId}`,
         uid: matchedUid,
-        email: matchedUser.email || input.customerEmail || '',
+        email: matchedUserRecord.email || input.customerEmail || '',
         provider: 'flutterwave',
         mode: 'test',
         planInterval: renewalInterval,
         baseCurrency: 'USD',
         baseAmountUsd: expectedUsd,
-        expectedCurrency,
-        expectedAmount,
+        expectedCurrency: priorSuccessful?.expectedCurrency || 'USD',
+        expectedAmount: priorSuccessful?.expectedAmount || expectedUsd,
         exchangeRate: priorSuccessful?.exchangeRate || 1,
-        paymentPlanId: input.paymentPlanId || matchedUser.flutterwavePaymentPlanId || undefined,
+        paymentPlanId:
+          input.paymentPlanId || matchedUserRecord.flutterwavePaymentPlanId || undefined,
         status: 'pending',
         isRenewal: true,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      store.payments[payment.txRef] = payment;
       isRenewal = true;
+      isNewRenewalRow = true;
     } else if (payment.status === 'successful') {
-      const sub = buildStatus(
-        payment.uid,
-        payment.email,
-        getOrCreateRecord(store, payment.uid, payment.email),
-        nowMs
-      );
-      return { outcome: 'duplicate', payment, subscription: sub };
+      const { record: existingUser } = await getOrCreateDbRecord(client, payment.uid, payment.email);
+      return {
+        outcome: 'duplicate',
+        payment,
+        subscription: buildStatus(payment.uid, payment.email, existingUser, nowMs),
+      };
     }
 
     // 4. Verify currency and amount strictly against server-recorded expected charge
     const paidCurrency = String(input.currency || '').toUpperCase();
     const paidAmount = Number(input.amount);
+
     if (paidCurrency !== payment.expectedCurrency) {
       payment.status = 'failed';
       payment.failureReason = `Currency mismatch (expected ${payment.expectedCurrency}, got ${paidCurrency}).`;
       payment.transactionId = cleanTxId;
       payment.updatedAt = nowIso;
-      persistStore(store, storePath);
+      if (isNewRenewalRow) {
+        await client.from('payments').insert(toPaymentDbPayload(payment));
+      } else {
+        await client
+          .from('payments')
+          .update({
+            status: 'failed',
+            failure_reason: payment.failureReason,
+            transaction_id: cleanTxId,
+          })
+          .eq('tx_ref', payment.txRef)
+          .neq('status', 'successful');
+      }
       return { outcome: 'rejected', reason: payment.failureReason, payment };
     }
 
@@ -916,12 +1083,28 @@ export async function applyVerifiedPaymentSuccess(
       payment.failureReason = `Amount mismatch (expected ${payment.expectedAmount} ${payment.expectedCurrency}, got ${paidAmount} ${paidCurrency}).`;
       payment.transactionId = cleanTxId;
       payment.updatedAt = nowIso;
-      persistStore(store, storePath);
+      if (isNewRenewalRow) {
+        await client.from('payments').insert(toPaymentDbPayload(payment));
+      } else {
+        await client
+          .from('payments')
+          .update({
+            status: 'failed',
+            failure_reason: payment.failureReason,
+            transaction_id: cleanTxId,
+          })
+          .eq('tx_ref', payment.txRef)
+          .neq('status', 'successful');
+      }
       return { outcome: 'rejected', reason: payment.failureReason, payment };
     }
 
-    // 5. Activate or extend paid subscription strictly inside this lock
-    const userRecord = getOrCreateRecord(store, payment.uid, payment.email);
+    // 5. Load authoritative subscription state and compute extended period
+    const { record: userRecord } = matchedUserRecord && matchedUid === payment.uid
+      ? { record: matchedUserRecord }
+      : await getOrCreateDbRecord(client, payment.uid, payment.email);
+
+    const previousSnapshot = structuredClone(userRecord);
     const existingEndMs = userRecord.currentPeriodEnd ? Date.parse(userRecord.currentPeriodEnd) : NaN;
     const stillActive =
       userRecord.plan === 'premium' &&
@@ -931,7 +1114,79 @@ export async function applyVerifiedPaymentSuccess(
 
     const periodStartDate = stillActive ? new Date(existingEndMs) : new Date(nowMs);
     const periodEndDate = addPeriodUtc(periodStartDate, payment.planInterval);
+    const priorPaymentStatus = payment.status;
+    const priorPaymentTxId = payment.transactionId ?? null;
 
+    payment.status = 'successful';
+    payment.transactionId = cleanTxId;
+    payment.flwRef = input.flwRef;
+    payment.paidAmount = paidAmount;
+    payment.paidCurrency = paidCurrency;
+    payment.periodStart = periodStartDate.toISOString();
+    payment.periodEnd = periodEndDate.toISOString();
+    payment.isRenewal = isRenewal || stillActive;
+    payment.verifiedAt = nowIso;
+    payment.updatedAt = nowIso;
+
+    // 6. Claim the payment row FIRST so PostgreSQL UNIQUE(transaction_id) blocks concurrent doubles
+    if (isNewRenewalRow) {
+      const { error: claimErr } = await client
+        .from('payments')
+        .insert(toPaymentDbPayload(payment))
+        .select(PAYMENT_COLUMNS)
+        .single();
+
+      if (claimErr) {
+        if (isUniqueViolation(claimErr)) {
+          return {
+            outcome: 'duplicate',
+            payment: (await getPaymentByTransactionId(client, cleanTxId)) ?? payment,
+            subscription: buildStatus(payment.uid, payment.email, previousSnapshot, nowMs),
+          };
+        }
+        throw claimErr;
+      }
+    } else {
+      const { data: claimedRows, error: claimErr } = await client
+        .from('payments')
+        .update({
+          status: 'successful',
+          transaction_id: cleanTxId,
+          flw_ref: payment.flwRef ?? null,
+          paid_amount: paidAmount,
+          paid_currency: paidCurrency,
+          period_start: payment.periodStart,
+          period_end: payment.periodEnd,
+          is_renewal: payment.isRenewal,
+          verified_at: nowIso,
+          failure_reason: null,
+        })
+        .eq('tx_ref', payment.txRef)
+        .neq('status', 'successful')
+        .select(PAYMENT_COLUMNS);
+
+      if (claimErr) {
+        if (isUniqueViolation(claimErr)) {
+          return {
+            outcome: 'duplicate',
+            payment: (await getPaymentByTransactionId(client, cleanTxId)) ?? payment,
+            subscription: buildStatus(payment.uid, payment.email, previousSnapshot, nowMs),
+          };
+        }
+        throw claimErr;
+      }
+      if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
+        const latest = await getPaymentByRef(payment.txRef, { supabaseClient: client });
+        return {
+          outcome: 'duplicate',
+          payment: latest ?? payment,
+          subscription: buildStatus(payment.uid, payment.email, previousSnapshot, nowMs),
+        };
+      }
+      payment = mapPaymentRow(claimedRows[0] as Record<string, any>);
+    }
+
+    // 7. Activate or extend paid subscription; revert payment claim if DB update fails so caller retries
     userRecord.plan = 'premium';
     userRecord.planSource = 'flutterwave';
     userRecord.billingInterval = payment.planInterval;
@@ -956,19 +1211,24 @@ export async function applyVerifiedPaymentSuccess(
       userRecord.flutterwaveSubscriptionId = String(input.subscriptionId);
     }
 
-    payment.status = 'successful';
-    payment.transactionId = cleanTxId;
-    payment.flwRef = input.flwRef;
-    payment.paidAmount = paidAmount;
-    payment.paidCurrency = paidCurrency;
-    payment.periodStart = periodStartDate.toISOString();
-    payment.periodEnd = periodEndDate.toISOString();
-    payment.isRenewal = isRenewal || stillActive;
-    payment.verifiedAt = nowIso;
-    payment.updatedAt = nowIso;
-
-    store.processedTransactions[cleanTxId] = payment.txRef;
-    persistStore(store, storePath);
+    try {
+      await saveDbRecord(client, payment.uid, userRecord);
+    } catch (subErr) {
+      // Best-effort rollback of the claimed receipt so retry can cleanly activate Premium
+      if (isNewRenewalRow) {
+        await client.from('payments').delete().eq('tx_ref', payment.txRef);
+      } else {
+        await client
+          .from('payments')
+          .update({
+            status: priorPaymentStatus,
+            transaction_id: priorPaymentTxId,
+            verified_at: null,
+          })
+          .eq('tx_ref', payment.txRef);
+      }
+      throw subErr;
+    }
 
     return {
       outcome: payment.isRenewal ? 'renewed' : 'activated',
@@ -987,47 +1247,63 @@ export async function applyPaymentFailure(
   },
   options: StoreOptions = {}
 ): Promise<{ recorded: boolean }> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
-  const nowMs = options.nowMs ?? Date.now();
-  const nowIso = new Date(nowMs).toISOString();
+  const client = requireBillingClient(options);
+  const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
 
   return withUserLock('billing-ledger', async () => {
-    const store = readStore(storePath);
     let changed = false;
 
-    if (input.txRef && store.payments[input.txRef]) {
-      const payment = store.payments[input.txRef];
-      if (payment.status !== 'successful') {
-        payment.status = 'failed';
-        payment.transactionId = input.transactionId || payment.transactionId;
-        payment.failureReason = (input.reason || 'Payment failed or was declined.').slice(0, 240);
-        payment.updatedAt = nowIso;
-        changed = true;
-      }
-      const userRec = store.users[payment.uid];
-      if (userRec) {
-        userRec.lastFailedAt = nowIso;
-        if (userRec.plan === 'premium' && userRec.planSource === 'flutterwave') {
-          userRec.subscriptionStatus = 'past_due';
-        }
-        changed = true;
-      }
-    } else if (input.customerEmail) {
-      const cleanEmail = input.customerEmail.trim().toLowerCase();
-      for (const rec of Object.values(store.users)) {
-        if (rec.email === cleanEmail && rec.planSource === 'flutterwave') {
-          rec.lastFailedAt = nowIso;
-          if (rec.plan === 'premium') {
-            rec.subscriptionStatus = 'past_due';
-          }
+    if (input.txRef) {
+      const payment = await getPaymentByRef(input.txRef, { supabaseClient: client });
+      if (payment) {
+        if (payment.status !== 'successful') {
+          const { error: payErr } = await client
+            .from('payments')
+            .update({
+              status: 'failed',
+              transaction_id: input.transactionId || payment.transactionId || null,
+              failure_reason: (input.reason || 'Payment failed or was declined.').slice(0, 240),
+            })
+            .eq('tx_ref', payment.txRef)
+            .neq('status', 'successful');
+          if (payErr && !isUniqueViolation(payErr)) throw payErr;
           changed = true;
         }
+
+        const userRec = await fetchSubscriptionRow(client, payment.uid);
+        if (userRec) {
+          userRec.lastFailedAt = nowIso;
+          if (userRec.plan === 'premium' && userRec.planSource === 'flutterwave') {
+            userRec.subscriptionStatus = 'past_due';
+          }
+          await saveDbRecord(client, payment.uid, userRec);
+          changed = true;
+        }
+        return { recorded: changed };
       }
     }
 
-    if (changed) {
-      persistStore(store, storePath);
+    if (input.customerEmail) {
+      const cleanEmail = input.customerEmail.trim().toLowerCase();
+      const { data: rows, error } = await client
+        .from('subscriptions')
+        .select(SUBSCRIPTION_COLUMNS)
+        .eq('email', cleanEmail)
+        .eq('plan_source', 'flutterwave');
+      if (error) throw error;
+
+      for (const raw of rows || []) {
+        const uid = String((raw as Record<string, any>).user_id);
+        const rec = mapSubscriptionRow(raw as Record<string, any>);
+        rec.lastFailedAt = nowIso;
+        if (rec.plan === 'premium') {
+          rec.subscriptionStatus = 'past_due';
+        }
+        await saveDbRecord(client, uid, rec);
+        changed = true;
+      }
     }
+
     return { recorded: changed };
   });
 }
@@ -1040,24 +1316,26 @@ export async function applySubscriptionCancellation(
   flutterwaveSubscriptionId: string | null;
   subscription: SubscriptionStatusPayload | null;
 }> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
   return withUserLock('billing-ledger', async () => {
-    const store = readStore(storePath);
-    const record = store.users[uid];
+    const record = await fetchSubscriptionRow(client, uid);
     if (!record) {
       return { found: false, flutterwaveSubscriptionId: null, subscription: null };
     }
-    const providerSubId = record.flutterwaveSubscriptionId || options.flutterwaveSubscriptionId || null;
+    const providerSubId =
+      record.flutterwaveSubscriptionId || options.flutterwaveSubscriptionId || null;
+
     if (record.plan === 'premium' && record.planSource === 'flutterwave') {
       record.cancelAtPeriodEnd = true;
       record.subscriptionStatus = 'cancelled';
       record.planUpdatedAt = nowIso;
       expireSubscriptionIfElapsed(record, nowMs);
-      persistStore(store, storePath);
+      await saveDbRecord(client, uid, record);
     }
+
     return {
       found: true,
       flutterwaveSubscriptionId: providerSubId,
@@ -1071,21 +1349,28 @@ export async function findUidByEmailOrSubscriptionId(
   subscriptionId?: string,
   options: StoreOptions = {}
 ): Promise<string | null> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
-  const store = readStore(storePath);
+  const client = requireBillingClient(options);
   if (subscriptionId) {
-    for (const [uid, rec] of Object.entries(store.users)) {
-      if (rec.flutterwaveSubscriptionId === String(subscriptionId)) {
-        return uid;
-      }
+    const { data, error } = await client
+      .from('subscriptions')
+      .select('user_id')
+      .eq('flutterwave_subscription_id', String(subscriptionId))
+      .limit(1);
+    if (error) throw error;
+    if (Array.isArray(data) && data.length > 0) {
+      return String((data[0] as { user_id: string }).user_id);
     }
   }
   if (email) {
     const cleanEmail = email.trim().toLowerCase();
-    for (const [uid, rec] of Object.entries(store.users)) {
-      if (rec.email === cleanEmail) {
-        return uid;
-      }
+    const { data, error } = await client
+      .from('subscriptions')
+      .select('user_id')
+      .eq('email', cleanEmail)
+      .limit(1);
+    if (error) throw error;
+    if (Array.isArray(data) && data.length > 0) {
+      return String((data[0] as { user_id: string }).user_id);
     }
   }
   return null;
@@ -1095,30 +1380,47 @@ export async function getUserPaymentHistory(
   uid: string,
   options: StoreOptions = {}
 ): Promise<PaymentRecord[]> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
-  const store = readStore(storePath);
-  return Object.values(store.payments)
-    .filter((p) => p.uid === uid)
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-    .slice(0, 25);
+  const client = requireBillingClient(options);
+  const { data, error } = await client
+    .from('payments')
+    .select(PAYMENT_COLUMNS)
+    .eq('user_id', uid)
+    .order('created_at', { ascending: false })
+    .limit(25);
+
+  if (error) {
+    throw error;
+  }
+  return (data || []).map((row) => mapPaymentRow(row as Record<string, any>));
 }
 
 export async function sweepExpiredSubscriptions(
   options: StoreOptions = {}
 ): Promise<{ expiredCount: number }> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowMs = options.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
   return withUserLock('billing-ledger', async () => {
-    const store = readStore(storePath);
+    const { data, error } = await client
+      .from('subscriptions')
+      .select(SUBSCRIPTION_COLUMNS)
+      .eq('plan', 'premium')
+      .eq('plan_source', 'flutterwave')
+      .lte('current_period_end', nowIso);
+
+    if (error) throw error;
     let expiredCount = 0;
-    for (const rec of Object.values(store.users)) {
+
+    for (const raw of data || []) {
+      const uid = String((raw as Record<string, any>).user_id);
+      const rec = mapSubscriptionRow(raw as Record<string, any>);
       if (expireSubscriptionIfElapsed(rec, nowMs)) {
+        await saveDbRecord(client, uid, rec);
         expiredCount += 1;
       }
     }
-    if (expiredCount > 0) {
-      persistStore(store, storePath);
-    }
+
     return { expiredCount };
   });
 }
@@ -1137,14 +1439,24 @@ export async function listTrackedSubscriptions(options: StoreOptions = {}): Prom
     usedToday: number;
     used: number;
     limit: number;
-    planUpdatedAt?: string;
+    planUpdatedAt?: string | null;
   }>
 > {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const client = requireBillingClient(options);
   const nowMs = options.nowMs ?? Date.now();
-  const store = readStore(storePath);
   const today = getTodayUtc(new Date(nowMs));
-  return Object.entries(store.users).map(([uid, record]) => {
+
+  const { data, error } = await client
+    .from('subscriptions')
+    .select(SUBSCRIPTION_COLUMNS)
+    .order('updated_at', { ascending: false })
+    .limit(500);
+
+  if (error) throw error;
+
+  return (data || []).map((raw) => {
+    const uid = String((raw as Record<string, any>).user_id);
+    const record = mapSubscriptionRow(raw as Record<string, any>);
     const status = buildStatus(uid, record.email || '', record, nowMs);
     return {
       uid,
@@ -1170,15 +1482,15 @@ export async function setUserPlanByAdmin(
   adminEmail: string,
   options: StoreOptions = {}
 ): Promise<{ uid: string; plan: PlanTier; email: string }> {
-  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
-  const nowMs = options.nowMs ?? Date.now();
   const cleanUid = targetUid.trim();
-  if (!/^[a-zA-Z0-9_\-]{6,128}$/.test(cleanUid)) {
+  if (!UUID_PATTERN.test(cleanUid)) {
     throw new Error('INVALID_UID');
   }
+  const client = requireBillingClient(options);
+  const nowMs = options.nowMs ?? Date.now();
+
   return withUserLock(cleanUid, async () => {
-    const store = readStore(storePath);
-    const record = getOrCreateRecord(store, cleanUid);
+    const { record } = await getOrCreateDbRecord(client, cleanUid);
     const nowIso = new Date(nowMs).toISOString();
     record.plan = plan;
     record.planSource = plan === 'premium' ? 'admin' : null;
@@ -1195,7 +1507,7 @@ export async function setUserPlanByAdmin(
     }
     record.planUpdatedAt = nowIso;
     record.planUpdatedBy = adminEmail.trim().toLowerCase().slice(0, 160);
-    persistStore(store, storePath);
+    await saveDbRecord(client, cleanUid, record);
     return {
       uid: cleanUid,
       plan: resolveEffectivePlan(record, record.email, nowMs).plan,

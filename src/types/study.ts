@@ -1,5 +1,3 @@
-import type { Timestamp } from 'firebase/firestore';
-
 export type SchoolLevel = 'High School' | 'University' | 'Graduate' | 'Self-Learner';
 export type DifficultyLevel = 'Easy' | 'Medium' | 'Hard';
 export type HomeworkMode = 'Step-by-step' | 'Hint first' | 'Concept check';
@@ -13,6 +11,15 @@ export type SubscriptionLifecycle =
   | 'past_due'
   | 'expired'
   | 'manual';
+
+export type TimestampValue =
+  | string
+  | Date
+  | { seconds: number; nanoseconds?: number }
+  | { toMillis: () => number }
+  | { toDate: () => Date }
+  | null
+  | undefined;
 
 export interface PlanFeatures {
   homeworkPhoto: boolean;
@@ -149,7 +156,7 @@ export const SCHOOL_LEVELS: SchoolLevel[] = [
   'Self-Learner',
 ];
 
-// Validation boundaries synced with firebase-blueprint.json & firestore.rules
+// Validation boundaries synced with supabase/migrations/001_initial_schema.sql
 export const LIMITS = {
   displayNameMax: 80,
   goalMax: 200,
@@ -177,8 +184,9 @@ export interface UserProfile {
   email: string;
   schoolLevel: SchoolLevel;
   goal: string;
-  createdAt?: Timestamp | Date | null;
-  updatedAt?: Timestamp | Date | null;
+  role?: 'student' | 'admin';
+  createdAt?: TimestampValue;
+  updatedAt?: TimestampValue;
 }
 
 export const RETENTION_DAYS = 5;
@@ -222,9 +230,9 @@ export interface StudyNote {
   summary: string;
   content: string;
   keyPoints: string[];
-  createdAt?: Timestamp | Date | null;
-  updatedAt?: Timestamp | Date | null;
-  expiresAt?: Timestamp | Date | null;
+  createdAt?: TimestampValue;
+  updatedAt?: TimestampValue;
+  expiresAt?: TimestampValue;
 }
 
 export interface QuizQuestion {
@@ -246,9 +254,9 @@ export interface Quiz {
   bestScore: number;
   attempts: number;
   completed: boolean;
-  createdAt?: Timestamp | Date | null;
-  updatedAt?: Timestamp | Date | null;
-  expiresAt?: Timestamp | Date | null;
+  createdAt?: TimestampValue;
+  updatedAt?: TimestampValue;
+  expiresAt?: TimestampValue;
 }
 
 export interface Flashcard {
@@ -267,9 +275,9 @@ export interface FlashcardDeck {
   cardsCount: number;
   masteredCount: number;
   cards: Flashcard[];
-  createdAt?: Timestamp | Date | null;
-  updatedAt?: Timestamp | Date | null;
-  expiresAt?: Timestamp | Date | null;
+  createdAt?: TimestampValue;
+  updatedAt?: TimestampValue;
+  expiresAt?: TimestampValue;
 }
 
 export interface ExamTask {
@@ -294,9 +302,9 @@ export interface ExamPlan {
   tasks: ExamTask[];
   completedTasks: number;
   totalTasks: number;
-  createdAt?: Timestamp | Date | null;
-  updatedAt?: Timestamp | Date | null;
-  expiresAt?: Timestamp | Date | null;
+  createdAt?: TimestampValue;
+  updatedAt?: TimestampValue;
+  expiresAt?: TimestampValue;
 }
 
 export interface HomeworkSession {
@@ -311,35 +319,37 @@ export interface HomeworkSession {
   steps: string[];
   finalAnswer: string;
   studyTip: string;
-  createdAt?: Timestamp | Date | null;
-  updatedAt?: Timestamp | Date | null;
-  expiresAt?: Timestamp | Date | null;
+  createdAt?: TimestampValue;
+  updatedAt?: TimestampValue;
+  expiresAt?: TimestampValue;
 }
 
-export function timestampToMillis(
-  value: Timestamp | Date | null | undefined
-): number | null {
+export function timestampToMillis(value: TimestampValue): number | null {
   if (!value) return null;
-  if (typeof (value as Timestamp).toMillis === 'function') {
-    const ms = (value as Timestamp).toMillis();
-    return Number.isFinite(ms) && ms > 0 ? ms : null;
-  }
-  if (typeof (value as Timestamp).toDate === 'function') {
-    const ms = (value as Timestamp).toDate().getTime();
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
     return Number.isFinite(ms) && ms > 0 ? ms : null;
   }
   if (value instanceof Date) {
     const ms = value.getTime();
     return Number.isFinite(ms) && ms > 0 ? ms : null;
   }
-  if (typeof (value as any).seconds === 'number') {
-    const ms = (value as any).seconds * 1000;
+  if (typeof (value as { toMillis?: () => number }).toMillis === 'function') {
+    const ms = (value as { toMillis: () => number }).toMillis();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof (value as { toDate?: () => Date }).toDate === 'function') {
+    const ms = (value as { toDate: () => Date }).toDate().getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof (value as { seconds?: number }).seconds === 'number') {
+    const ms = (value as { seconds: number }).seconds * 1000;
     return Number.isFinite(ms) && ms > 0 ? ms : null;
   }
   return null;
 }
 
-export function formatShortDate(value: Timestamp | Date | null | undefined): string {
+export function formatShortDate(value: TimestampValue): string {
   const ms = timestampToMillis(value);
   if (ms === null) return 'Just now';
   return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
@@ -366,11 +376,12 @@ export interface RetentionInfo {
 }
 
 export function getRetentionInfo(
-  createdAt: Timestamp | Date | null | undefined,
-  expiresAt: Timestamp | Date | null | undefined,
+  createdAt: TimestampValue,
+  expiresAt: TimestampValue,
   serverNowMs?: number
 ): RetentionInfo {
-  const now = typeof serverNowMs === 'number' && Number.isFinite(serverNowMs) ? serverNowMs : Date.now();
+  const now =
+    typeof serverNowMs === 'number' && Number.isFinite(serverNowMs) ? serverNowMs : Date.now();
   const createdMs = timestampToMillis(createdAt);
   const explicitExpiresMs = timestampToMillis(expiresAt);
   const effectiveExpiresMs =

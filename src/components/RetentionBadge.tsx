@@ -1,10 +1,9 @@
 import { Clock } from 'lucide-react';
-import type { Timestamp } from 'firebase/firestore';
-import { getRetentionInfo } from '../types/study';
+import { getRetentionInfo, type TimestampValue } from '../types/study';
 
 interface RetentionMetaProps {
-  createdAt?: Timestamp | Date | null;
-  expiresAt?: Timestamp | Date | null;
+  createdAt?: TimestampValue;
+  expiresAt?: TimestampValue;
   serverNowMs?: number;
   compact?: boolean;
 }

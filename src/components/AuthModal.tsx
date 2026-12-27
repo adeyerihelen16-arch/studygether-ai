@@ -13,21 +13,30 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
-type AuthMode = 'login' | 'register' | 'forgot';
+type AuthMode = 'login' | 'register' | 'forgot' | 'recovery';
 
 interface AuthModalProps {
   open: boolean;
-  initialMode?: 'login' | 'register';
+  initialMode?: 'login' | 'register' | 'recovery';
   onClose: () => void;
   onSuccess?: () => void;
 }
 
 export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: AuthModalProps) {
-  const { signInWithGoogle, signInWithEmail, registerWithEmail, resetPassword } = useAuth();
+  const {
+    supabaseConfigured,
+    signInWithGoogle,
+    signInWithEmail,
+    registerWithEmail,
+    resetPassword,
+    updatePassword,
+    clearPasswordRecovery,
+  } = useAuth();
   const [mode, setMode] = useState<AuthMode>(initialMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -39,6 +48,7 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
       setError('');
       setNotice('');
       setPassword('');
+      setConfirmPassword('');
       setShowPassword(false);
     }
   }, [open, initialMode]);
@@ -51,17 +61,21 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
     setNotice('');
   }
 
+  function handleClose() {
+    if (mode === 'recovery') {
+      clearPasswordRecovery();
+    }
+    onClose();
+  }
+
   async function handleGoogle() {
     setError('');
     setNotice('');
     setLoading(true);
     try {
       await signInWithGoogle();
-      onSuccess?.();
-      onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Google sign-in failed.');
-    } finally {
       setLoading(false);
     }
   }
@@ -70,6 +84,31 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
     e.preventDefault();
     setError('');
     setNotice('');
+
+    if (mode === 'recovery') {
+      if (password.length < 8) {
+        setError('Please choose a password with at least 8 characters.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+      setLoading(true);
+      try {
+        await updatePassword(password);
+        setNotice('Your password has been updated. You are now signed in.');
+        setTimeout(() => {
+          onSuccess?.();
+          onClose();
+        }, 900);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not update password.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
 
     if (mode === 'forgot') {
       if (!email.trim()) {
@@ -108,11 +147,16 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
     setLoading(true);
     try {
       if (mode === 'register') {
-        await registerWithEmail(name, email, password);
-        setNotice(
-          'Account created! We sent a verification link to your email. Verify it to unlock private cloud saving across devices.'
-        );
-        onSuccess?.();
+        const res = await registerWithEmail(name, email, password);
+        if (res.needsEmailVerification) {
+          setNotice(
+            'Account created! We sent a verification link to your email. Verify it to unlock private cloud saving across devices.'
+          );
+          onSuccess?.();
+        } else {
+          onSuccess?.();
+          onClose();
+        }
       } else {
         await signInWithEmail(email, password);
         onSuccess?.();
@@ -130,6 +174,8 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
       ? 'Welcome back'
       : mode === 'register'
       ? 'Create your private student account'
+      : mode === 'recovery'
+      ? 'Set a new password'
       : 'Reset your password';
 
   const subtitle =
@@ -137,6 +183,8 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
       ? 'Sign in to access your private notes, quizzes, flashcards, and exam plans.'
       : mode === 'register'
       ? 'Your study records stay private to your account and sync across devices.'
+      : mode === 'recovery'
+      ? 'Choose a strong new password (at least 8 characters) for your student account.'
       : 'Enter your email address and we will send you a secure reset link.';
 
   return (
@@ -158,7 +206,7 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Close sign in dialog"
             className="min-w-[44px] min-h-[44px] -mt-2 -mr-2 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
           >
@@ -166,12 +214,24 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
           </button>
         </div>
 
-        {mode !== 'forgot' && (
+        {!supabaseConfigured && (
+          <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-900">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+            <span>
+              Supabase authentication is not configured yet. Add{' '}
+              <strong className="font-semibold">SUPABASE_URL</strong> and{' '}
+              <strong className="font-semibold">SUPABASE_ANON_KEY</strong> to your environment
+              variables to enable sign-in and cloud sync.
+            </span>
+          </div>
+        )}
+
+        {mode !== 'forgot' && mode !== 'recovery' && (
           <>
             <button
               type="button"
               onClick={handleGoogle}
-              disabled={loading}
+              disabled={loading || !supabaseConfigured}
               className="w-full min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold flex items-center justify-center gap-3 transition-colors disabled:opacity-60"
             >
               <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
@@ -261,30 +321,32 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
             </div>
           )}
 
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1.5" htmlFor="auth-email">
-              Email address
-            </label>
-            <div className="relative">
-              <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                id="auth-email"
-                type="email"
-                required
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@university.edu"
-                className="w-full min-h-[46px] pl-10 pr-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-sm text-slate-900 outline-none focus:border-blue-500"
-              />
+          {mode !== 'recovery' && (
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1.5" htmlFor="auth-email">
+                Email address
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  id="auth-email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@university.edu"
+                  className="w-full min-h-[46px] pl-10 pr-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-sm text-slate-900 outline-none focus:border-blue-500"
+                />
+              </div>
             </div>
-          </div>
+          )}
 
           {mode !== 'forgot' && (
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="block text-xs font-medium text-slate-600" htmlFor="auth-password">
-                  Password
+                  {mode === 'recovery' ? 'New password' : 'Password'}
                 </label>
                 {mode === 'login' && (
                   <button
@@ -302,11 +364,11 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
                   id="auth-password"
                   type={showPassword ? 'text' : 'password'}
                   required
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  minLength={mode === 'register' ? 8 : 1}
+                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                  minLength={mode === 'login' ? 1 : 8}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === 'register' ? 'At least 8 characters' : 'Enter your password'}
+                  placeholder={mode === 'login' ? 'Enter your password' : 'At least 8 characters'}
                   className="w-full min-h-[46px] pl-10 pr-12 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-sm text-slate-900 outline-none focus:border-blue-500"
                 />
                 <button
@@ -321,9 +383,34 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
             </div>
           )}
 
+          {mode === 'recovery' && (
+            <div>
+              <label
+                className="block text-xs font-medium text-slate-600 mb-1.5"
+                htmlFor="auth-confirm-password"
+              >
+                Confirm new password
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  id="auth-confirm-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="new-password"
+                  minLength={8}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter your new password"
+                  className="w-full min-h-[46px] pl-10 pr-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-sm text-slate-900 outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+          )}
+
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || !supabaseConfigured}
             className="w-full min-h-[48px] mt-1 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
           >
             <span>
@@ -333,6 +420,8 @@ export function AuthModal({ open, initialMode = 'login', onClose, onSuccess }: A
                 ? 'Sign in'
                 : mode === 'register'
                 ? 'Create account'
+                : mode === 'recovery'
+                ? 'Save new password'
                 : 'Send reset link'}
             </span>
             {!loading && <ArrowRight className="w-4 h-4" />}

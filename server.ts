@@ -17,6 +17,7 @@ import {
   getSubscriptionStatus,
   getUserPaymentHistory,
   isAdminEmail,
+  isBillingStorageError,
   listTrackedSubscriptions,
   PLAN_CONFIGS,
   PREMIUM_MONTHLY_LIMIT,
@@ -49,6 +50,10 @@ import {
   RETENTION_MS,
   startRetentionScheduler,
 } from './server/retentionService.ts';
+import {
+  getSupabaseConfigStatus,
+  readSupabaseBackendConfig,
+} from './server/supabaseAdmin.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -75,6 +80,64 @@ interface AuthenticatedRequest extends Request {
 
 const app = express();
 app.set('trust proxy', 1);
+
+const DEFAULT_CLOUDFLARE_URL =
+  'https://studygether-ai1.httpsgithubcomadeyerihelen16-archstudygether-ai.workers.dev';
+
+function parseOriginCandidate(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'MY_APP_URL') return '';
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^localhost(:|\/|$)|^127\.0\.0\.1(:|\/|$)/i.test(trimmed)
+    ? `http://${trimmed}`
+    : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      return parsed.origin;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function buildAllowedOrigins(): Set<string> {
+  const origins = new Set<string>();
+  const rawList = [
+    DEFAULT_CLOUDFLARE_URL,
+    process.env.ALLOWED_ORIGINS || '',
+    process.env.SITE_URL || '',
+    process.env.VITE_SITE_URL || '',
+    process.env.CLOUDFLARE_PAGES_URL || '',
+    process.env.APP_URL || '',
+  ];
+  for (const item of rawList) {
+    for (const part of item.split(',')) {
+      const origin = parseOriginCandidate(part);
+      if (origin) origins.add(origin);
+    }
+  }
+  return origins;
+}
+
+const allowedOrigins = buildAllowedOrigins();
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  if (origin && allowedOrigins.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type');
+    res.setHeader('Access-Control-Max-Age', '86400');
+  }
+  if (req.method === 'OPTIONS') {
+    return origin && allowedOrigins.has(origin) ? res.sendStatus(204) : res.sendStatus(403);
+  }
+  return next();
+});
+
 app.use(express.json({ limit: '6mb' }));
 
 // Per-IP/account short-window burst guard (25 requests / minute)
@@ -96,7 +159,7 @@ function rateLimitAi(req: AuthenticatedRequest, res: Response, next: NextFunctio
   return next();
 }
 
-// Verify Firebase ID token cryptographically (zero client trust)
+// Verify Supabase Auth JWT access token server-side (zero client trust)
 async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   try {
     const decoded = await verifyBearerToken(req.headers.authorization);
@@ -220,17 +283,28 @@ function sendPremiumFeatureRequired(res: Response, featureMessage: string, statu
   });
 }
 
+function sendBillingStorageUnavailable(res: Response) {
+  return res.status(503).json({
+    error:
+      'Persistent billing storage is not configured yet. Add SUPABASE_SERVICE_ROLE_KEY on the backend server.',
+    code: 'BILLING_STORAGE_NOT_CONFIGURED',
+  });
+}
+
 function resolveRedirectOrigin(req: Request): string {
-  const envUrl = (process.env.APP_URL || '').trim();
-  if (envUrl && envUrl !== 'MY_APP_URL') {
-    try {
-      const parsed = new URL(envUrl);
-      if (parsed.protocol === 'https:' || parsed.hostname === 'localhost') {
-        return parsed.origin;
-      }
-    } catch {
-      // Fall back to request host
-    }
+  const candidates = [
+    process.env.SITE_URL,
+    process.env.CLOUDFLARE_PAGES_URL,
+    process.env.VITE_SITE_URL,
+    process.env.APP_URL,
+  ];
+  for (const raw of candidates) {
+    const origin = parseOriginCandidate(raw || '');
+    if (origin) return origin;
+  }
+  const reqOrigin = req.headers.origin;
+  if (typeof reqOrigin === 'string' && allowedOrigins.has(reqOrigin)) {
+    return reqOrigin;
   }
   const host = (req.get('x-forwarded-host') || req.get('host') || `localhost:${PORT}`)
     .split(',')[0]
@@ -242,14 +316,26 @@ function resolveRedirectOrigin(req: Request): string {
   return `${safeProto}://${host}`;
 }
 
+// Public runtime configuration for frontend (strictly non-secret values only)
+app.get('/api/config', (_req: Request, res: Response) => {
+  const sb = readSupabaseBackendConfig();
+  return res.json({
+    supabaseUrl: sb.url,
+    supabaseAnonKey: sb.anonKey,
+    siteUrl: sb.siteUrl,
+  });
+});
+
 // Health check
 app.get('/api/health', (_req: Request, res: Response) => {
   const flw = getFlutterwaveConfigStatus();
+  const supabase = getSupabaseConfigStatus();
   res.json({
     ok: true,
     aiConfigured: Boolean(ai),
     retentionDays: RETENTION_DAYS,
     retentionMs: RETENTION_MS,
+    supabase,
     billing: {
       provider: 'flutterwave',
       mode: 'test',
@@ -260,6 +346,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
       premiumMonthlyLimit: PREMIUM_MONTHLY_LIMIT,
       flutterwaveConfigured: flw.configured,
       missingConfig: flw.missing,
+      storageConfigured: supabase.hasServiceRole,
+      storageMissing: supabase.hasServiceRole ? [] : ['SUPABASE_SERVICE_ROLE_KEY'],
     },
     plans: {
       free: {
@@ -366,6 +454,9 @@ app.post(
         recurringPlanAttached: Boolean(checkout.paymentPlanId),
       });
     } catch (err) {
+      if (isBillingStorageError(err)) {
+        return sendBillingStorageUnavailable(res);
+      }
       const msg = err instanceof Error ? err.message : '';
       if (msg === 'FLW_TEST_KEY_REQUIRED') {
         return res.status(503).json({
@@ -402,7 +493,16 @@ app.get(
       return res.status(400).json({ error: 'Valid tx_ref and transaction_id are required.' });
     }
 
-    const pending = await getPaymentByRef(txRef);
+    let pending;
+    try {
+      pending = await getPaymentByRef(txRef);
+    } catch (err) {
+      if (isBillingStorageError(err)) {
+        return sendBillingStorageUnavailable(res);
+      }
+      console.error('Flutterwave pending payment lookup error:', err);
+      return res.status(500).json({ error: 'Could not look up payment reference right now.' });
+    }
     if (!pending || pending.uid !== req.authUser!.uid) {
       return res.status(404).json({ error: 'Payment reference not found for your account.' });
     }
@@ -460,6 +560,9 @@ app.get(
         payment: result.payment,
       });
     } catch (err) {
+      if (isBillingStorageError(err)) {
+        return sendBillingStorageUnavailable(res);
+      }
       console.error('Flutterwave verify error:', err);
       return res.status(502).json({
         error: 'Could not verify payment with Flutterwave right now. Please try again.',
@@ -494,6 +597,9 @@ app.post(
         subscription: cancelResult.subscription,
       });
     } catch (err) {
+      if (isBillingStorageError(err)) {
+        return sendBillingStorageUnavailable(res);
+      }
       console.error('Cancel subscription error:', err);
       return res.status(500).json({ error: 'Could not cancel subscription right now.' });
     }
@@ -506,6 +612,9 @@ app.get('/api/billing/history', requireAuth, async (req: AuthenticatedRequest, r
     const payments = await getUserPaymentHistory(req.authUser!.uid);
     return res.json({ payments });
   } catch (err) {
+    if (isBillingStorageError(err)) {
+      return sendBillingStorageUnavailable(res);
+    }
     console.error('Billing history error:', err);
     return res.status(500).json({ error: 'Could not load payment history right now.' });
   }
@@ -592,6 +701,9 @@ app.post('/api/webhooks/flutterwave', async (req: Request, res: Response) => {
 
     return res.status(200).json({ ok: true, ignored: eventName || 'unknown' });
   } catch (err) {
+    if (isBillingStorageError(err)) {
+      return sendBillingStorageUnavailable(res);
+    }
     console.error('Flutterwave webhook error:', err);
     return res.status(500).json({ error: 'Could not process webhook event.' });
   }
@@ -639,6 +751,9 @@ app.get('/api/subscription/status', requireAuth, async (req: AuthenticatedReques
     const status = await getSubscriptionStatus(req.authUser!.uid, req.authUser!.email);
     return res.json(status);
   } catch (err) {
+    if (isBillingStorageError(err)) {
+      return sendBillingStorageUnavailable(res);
+    }
     console.error('Subscription status error:', err);
     return res.status(500).json({ error: 'Could not load subscription status right now.' });
   }
@@ -654,6 +769,9 @@ app.get(
       const users = await listTrackedSubscriptions();
       return res.json({ users });
     } catch (err) {
+      if (isBillingStorageError(err)) {
+        return sendBillingStorageUnavailable(res);
+      }
       console.error('Admin list subscriptions error:', err);
       return res.status(500).json({ error: 'Could not load subscriptions.' });
     }
@@ -678,6 +796,9 @@ app.post(
       );
       return res.json(updated);
     } catch (err) {
+      if (isBillingStorageError(err)) {
+        return sendBillingStorageUnavailable(res);
+      }
       if (err instanceof Error && err.message === 'INVALID_UID') {
         return res.status(400).json({ error: 'Invalid student account ID format.' });
       }
@@ -1300,10 +1421,17 @@ async function start() {
 
   startRetentionScheduler();
   void sweepExpiredSubscriptions().catch((err) => {
+    if (isBillingStorageError(err)) {
+      console.warn('Subscription expiration sweep paused: SUPABASE_SERVICE_ROLE_KEY is not configured.');
+      return;
+    }
     console.error('Initial subscription expiration sweep failed:', err);
   });
   const expiryTimer = setInterval(() => {
     void sweepExpiredSubscriptions().catch((err) => {
+      if (isBillingStorageError(err)) {
+        return;
+      }
       console.error('Scheduled subscription expiration sweep failed:', err);
     });
   }, 15 * 60 * 1000);

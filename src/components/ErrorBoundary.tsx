@@ -23,10 +23,10 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   render() {
     if (this.state.hasError) {
       let friendly = 'We hit an unexpected issue while displaying this screen.';
-      if (this.state.message.includes('Quota exceeded')) {
-        friendly = 'Daily database quota has been reached. Quota resets tomorrow at midnight Pacific.';
-      } else if (this.state.message.includes('Missing or insufficient permissions')) {
+      if (/permission denied|row-level security/i.test(this.state.message)) {
         friendly = 'Access was denied for this action. Please sign in again or verify your email.';
+      } else if (/supabase is not configured/i.test(this.state.message)) {
+        friendly = 'Database connection is not configured yet. Please check SUPABASE_URL and SUPABASE_ANON_KEY.';
       }
       return (
         <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4">

@@ -49,7 +49,7 @@ import {
   updateExamTasks,
   updateUserProfile,
 } from './lib/studyStore';
-import { getFriendlyFirestoreError } from './lib/firebase';
+import { getFriendlyDbError } from './lib/supabase';
 import {
   getRetentionInfo,
   type AppView,
@@ -78,13 +78,15 @@ function StudygetherApp() {
     resendVerificationEmail,
     refreshUserVerification,
     refreshProfile,
+    isPasswordRecovery,
+    clearPasswordRecovery,
     logout,
     setProfileLocal,
   } = useAuth();
 
   const [view, setView] = useState<AppView>('dashboard');
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'register' | 'recovery'>('login');
 
   // Subscription & monthly AI allowance state (authoritative from server)
   const [subscription, setSubscription] = useState<SubscriptionStatus | null>(null);
@@ -200,11 +202,11 @@ function StudygetherApp() {
 
       if (failed.length > 0) {
         setDataError(
-          `Could not load ${failed.join(', ')}. ${getFriendlyFirestoreError(firstError)}`
+          `Could not load ${failed.join(', ')}. ${getFriendlyDbError(firstError)}`
         );
       }
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err));
+      setDataError(getFriendlyDbError(err));
     } finally {
       setLoadingData(false);
     }
@@ -223,7 +225,7 @@ function StudygetherApp() {
     setDataError('');
 
     if (user && emailVerified) {
-      void loadAllData(user.uid);
+      void loadAllData(user.id);
     } else {
       setNotes([]);
       setQuizzes([]);
@@ -232,12 +234,19 @@ function StudygetherApp() {
       setHomework([]);
       setRetentionNotice('');
     }
-  }, [authReady, user?.uid, emailVerified, loadAllData]);
+  }, [authReady, user?.id, emailVerified, loadAllData]);
+
+  useEffect(() => {
+    if (isPasswordRecovery) {
+      setAuthModalMode('recovery');
+      setAuthModalOpen(true);
+    }
+  }, [isPasswordRecovery]);
 
   useEffect(() => {
     if (!authReady || !user || !emailVerified || !dataError) return;
     const handleOnline = () => {
-      void loadAllData(user.uid);
+      void loadAllData(user.id);
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
@@ -266,7 +275,7 @@ function StudygetherApp() {
     } else {
       setSubscription(null);
     }
-  }, [authReady, user?.uid, emailVerified, refreshSubscription]);
+  }, [authReady, user?.id, emailVerified, refreshSubscription]);
 
   // Verify Flutterwave redirect callbacks strictly against the server (never trust URL params alone)
   useEffect(() => {
@@ -335,7 +344,7 @@ function StudygetherApp() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, user?.uid, emailVerified, refreshSubscription]);
+  }, [authReady, user?.id, emailVerified, refreshSubscription]);
 
   function openUpgrade(reason?: string) {
     setUpgradeReason(reason);
@@ -353,10 +362,10 @@ function StudygetherApp() {
     if (!user || !emailVerified) return;
     void refreshProfile();
     void refreshSubscription();
-    void loadAllData(user.uid);
+    void loadAllData(user.id);
   }, [user, emailVerified, refreshProfile, refreshSubscription, loadAllData]);
 
-  function openAuth(mode: 'login' | 'register' = 'login') {
+  function openAuth(mode: 'login' | 'register' | 'recovery' = 'login') {
     setAuthModalMode(mode);
     setAuthModalOpen(true);
   }
@@ -377,26 +386,26 @@ function StudygetherApp() {
   }): Promise<void> {
     if (!user) throw new Error('Please sign in to save notes.');
     try {
-      const saved = await saveNote(user.uid, payload, getServerNowMs());
+      const saved = await saveNote(user.id, payload, getServerNowMs());
       setNotes((prev) => [saved, ...prev.filter((n) => n.id !== saved.id)]);
-      // Re-fetch from Firestore to confirm server persistence
-      const fresh = await fetchNotes(user.uid);
+      // Re-fetch from Supabase to confirm server persistence
+      const fresh = await fetchNotes(user.id);
       setNotes(
         fresh.filter((item) => !getRetentionInfo(item.createdAt, item.expiresAt, getServerNowMs()).isExpired)
       );
       setDataError('');
     } catch (err) {
-      throw new Error(getFriendlyFirestoreError(err, 'Could not save note to the cloud.'));
+      throw new Error(getFriendlyDbError(err, 'Could not save note to the cloud.'));
     }
   }
 
   async function handleDeleteNote(id: string) {
     if (!user) return;
     try {
-      await deleteNote(user.uid, id);
+      await deleteNote(user.id, id);
       setNotes((prev) => prev.filter((n) => n.id !== id));
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not delete note.'));
+      setDataError(getFriendlyDbError(err, 'Could not delete note.'));
     }
   }
 
@@ -409,31 +418,31 @@ function StudygetherApp() {
   }): Promise<string> {
     if (!user) throw new Error('Please sign in to save quizzes.');
     try {
-      const id = await saveQuiz(user.uid, payload, getServerNowMs());
-      setQuizzes(await fetchQuizzes(user.uid));
+      const id = await saveQuiz(user.id, payload, getServerNowMs());
+      setQuizzes(await fetchQuizzes(user.id));
       return id;
     } catch (err) {
-      throw new Error(getFriendlyFirestoreError(err, 'Could not save quiz.'));
+      throw new Error(getFriendlyDbError(err, 'Could not save quiz.'));
     }
   }
 
   async function handleRecordAttempt(quiz: Quiz, scorePct: number) {
     if (!user) return;
     try {
-      await recordQuizAttempt(user.uid, quiz, scorePct);
-      setQuizzes(await fetchQuizzes(user.uid));
+      await recordQuizAttempt(user.id, quiz, scorePct);
+      setQuizzes(await fetchQuizzes(user.id));
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not save quiz score.'));
+      setDataError(getFriendlyDbError(err, 'Could not save quiz score.'));
     }
   }
 
   async function handleDeleteQuiz(id: string) {
     if (!user) return;
     try {
-      await deleteQuiz(user.uid, id);
+      await deleteQuiz(user.id, id);
       setQuizzes((prev) => prev.filter((q) => q.id !== id));
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not delete quiz.'));
+      setDataError(getFriendlyDbError(err, 'Could not delete quiz.'));
     }
   }
 
@@ -444,18 +453,18 @@ function StudygetherApp() {
   }): Promise<string> {
     if (!user) throw new Error('Please sign in to save flashcards.');
     try {
-      const id = await saveDeck(user.uid, payload, getServerNowMs());
-      setDecks(await fetchDecks(user.uid));
+      const id = await saveDeck(user.id, payload, getServerNowMs());
+      setDecks(await fetchDecks(user.id));
       return id;
     } catch (err) {
-      throw new Error(getFriendlyFirestoreError(err, 'Could not save flashcard deck.'));
+      throw new Error(getFriendlyDbError(err, 'Could not save flashcard deck.'));
     }
   }
 
   async function handleUpdateDeckCards(deckId: string, cards: Flashcard[]) {
     if (!user) return;
     try {
-      await updateDeckCards(user.uid, deckId, cards);
+      await updateDeckCards(user.id, deckId, cards);
       setDecks((prev) =>
         prev.map((d) =>
           d.id === deckId
@@ -469,17 +478,17 @@ function StudygetherApp() {
         )
       );
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not update flashcard progress.'));
+      setDataError(getFriendlyDbError(err, 'Could not update flashcard progress.'));
     }
   }
 
   async function handleDeleteDeck(id: string) {
     if (!user) return;
     try {
-      await deleteDeck(user.uid, id);
+      await deleteDeck(user.id, id);
       setDecks((prev) => prev.filter((d) => d.id !== id));
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not delete deck.'));
+      setDataError(getFriendlyDbError(err, 'Could not delete deck.'));
     }
   }
 
@@ -494,18 +503,18 @@ function StudygetherApp() {
   }): Promise<string> {
     if (!user) throw new Error('Please sign in to save exam plans.');
     try {
-      const id = await saveExamPlan(user.uid, payload, getServerNowMs());
-      setExamPlans(await fetchExamPlans(user.uid));
+      const id = await saveExamPlan(user.id, payload, getServerNowMs());
+      setExamPlans(await fetchExamPlans(user.id));
       return id;
     } catch (err) {
-      throw new Error(getFriendlyFirestoreError(err, 'Could not save exam plan.'));
+      throw new Error(getFriendlyDbError(err, 'Could not save exam plan.'));
     }
   }
 
   async function handleUpdateTasks(planId: string, tasks: ExamTask[]) {
     if (!user) return;
     try {
-      await updateExamTasks(user.uid, planId, tasks);
+      await updateExamTasks(user.id, planId, tasks);
       setExamPlans((prev) =>
         prev.map((p) =>
           p.id === planId
@@ -519,17 +528,17 @@ function StudygetherApp() {
         )
       );
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not update exam task.'));
+      setDataError(getFriendlyDbError(err, 'Could not update exam task.'));
     }
   }
 
   async function handleDeletePlan(id: string) {
     if (!user) return;
     try {
-      await deleteExamPlan(user.uid, id);
+      await deleteExamPlan(user.id, id);
       setExamPlans((prev) => prev.filter((p) => p.id !== id));
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not delete exam plan.'));
+      setDataError(getFriendlyDbError(err, 'Could not delete exam plan.'));
     }
   }
 
@@ -546,20 +555,20 @@ function StudygetherApp() {
   }) {
     if (!user) throw new Error('Please sign in to save homework help.');
     try {
-      await saveHomeworkSession(user.uid, payload, getServerNowMs());
-      setHomework(await fetchHomeworkSessions(user.uid));
+      await saveHomeworkSession(user.id, payload, getServerNowMs());
+      setHomework(await fetchHomeworkSessions(user.id));
     } catch (err) {
-      throw new Error(getFriendlyFirestoreError(err, 'Could not save homework session.'));
+      throw new Error(getFriendlyDbError(err, 'Could not save homework session.'));
     }
   }
 
   async function handleDeleteHomework(id: string) {
     if (!user) return;
     try {
-      await deleteHomeworkSession(user.uid, id);
+      await deleteHomeworkSession(user.id, id);
       setHomework((prev) => prev.filter((h) => h.id !== id));
     } catch (err) {
-      setDataError(getFriendlyFirestoreError(err, 'Could not delete homework session.'));
+      setDataError(getFriendlyDbError(err, 'Could not delete homework session.'));
     }
   }
 
@@ -570,14 +579,14 @@ function StudygetherApp() {
   }) {
     if (!user) throw new Error('Please sign in to update your profile.');
     try {
-      await updateUserProfile(user.uid, updates);
+      await updateUserProfile(user.id, updates);
       setProfileLocal({
-        ownerId: user.uid,
+        ownerId: user.id,
         email: user.email || '',
         ...updates,
       });
     } catch (err) {
-      throw new Error(getFriendlyFirestoreError(err, 'Could not save profile changes.'));
+      throw new Error(getFriendlyDbError(err, 'Could not save profile changes.'));
     }
   }
 
@@ -599,7 +608,17 @@ function StudygetherApp() {
     { label: 'Exams', view: 'exam', icon: CalendarCheck, active: view === 'exam' },
   ];
 
-  const initials = (profile?.displayName || user?.displayName || user?.email || 'S')
+  const userDisplayName =
+    (typeof user?.user_metadata?.full_name === 'string' && user.user_metadata.full_name.trim()) ||
+    (typeof user?.user_metadata?.name === 'string' && user.user_metadata.name.trim()) ||
+    '';
+
+  const hasPasswordProvider = Boolean(
+    user?.app_metadata?.providers?.includes('email') ||
+      user?.identities?.some((i) => i.provider === 'email')
+  );
+
+  const initials = (profile?.displayName || userDisplayName || user?.email || 'S')
     .slice(0, 1)
     .toUpperCase();
 
@@ -726,7 +745,7 @@ function StudygetherApp() {
             {view === 'dashboard' &&
               (user ? (
                 <DashboardView
-                  key={user.uid}
+                  key={user.id}
                   profile={profile}
                   emailVerified={emailVerified}
                   subscription={subscription}
@@ -772,7 +791,7 @@ function StudygetherApp() {
 
             {view === 'homework' && (
               <HomeworkView
-                key={`homework-${user?.uid || 'guest'}`}
+                key={`homework-${user?.id || 'guest'}`}
                 isAuthenticated={Boolean(user)}
                 emailVerified={emailVerified}
                 canSaveToCloud={canSaveToCloud}
@@ -792,7 +811,7 @@ function StudygetherApp() {
 
             {view === 'notes' && (
               <NotesView
-                key={`notes-${user?.uid || 'guest'}`}
+                key={`notes-${user?.id || 'guest'}`}
                 isAuthenticated={Boolean(user)}
                 emailVerified={emailVerified}
                 canSaveToCloud={canSaveToCloud}
@@ -823,7 +842,7 @@ function StudygetherApp() {
 
             {view === 'quiz' && (
               <QuizView
-                key={`quiz-${user?.uid || 'guest'}`}
+                key={`quiz-${user?.id || 'guest'}`}
                 isAuthenticated={Boolean(user)}
                 emailVerified={emailVerified}
                 canSaveToCloud={canSaveToCloud}
@@ -846,7 +865,7 @@ function StudygetherApp() {
 
             {view === 'flashcards' && (
               <FlashcardsView
-                key={`flashcards-${user?.uid || 'guest'}`}
+                key={`flashcards-${user?.id || 'guest'}`}
                 isAuthenticated={Boolean(user)}
                 emailVerified={emailVerified}
                 canSaveToCloud={canSaveToCloud}
@@ -869,7 +888,7 @@ function StudygetherApp() {
 
             {view === 'exam' && (
               <ExamView
-                key={`exam-${user?.uid || 'guest'}`}
+                key={`exam-${user?.id || 'guest'}`}
                 isAuthenticated={Boolean(user)}
                 emailVerified={emailVerified}
                 canSaveToCloud={canSaveToCloud}
@@ -897,9 +916,7 @@ function StudygetherApp() {
                   subscription={subscription}
                   onOpenUpgrade={openUpgrade}
                   onRefreshSubscription={refreshSubscription}
-                  hasPasswordProvider={Boolean(
-                    user.providerData?.some((p) => p.providerId === 'password')
-                  )}
+                  hasPasswordProvider={hasPasswordProvider}
                   onSaveProfile={handleSaveProfile}
                   onResetPassword={resetPassword}
                   onResendVerification={resendVerificationEmail}
@@ -967,7 +984,10 @@ function StudygetherApp() {
       <AuthModal
         open={authModalOpen}
         initialMode={authModalMode}
-        onClose={() => setAuthModalOpen(false)}
+        onClose={() => {
+          setAuthModalOpen(false);
+          if (isPasswordRecovery) clearPasswordRecovery();
+        }}
       />
 
       <UpgradeModal
@@ -976,7 +996,7 @@ function StudygetherApp() {
         subscription={subscription}
         isAuthenticated={Boolean(user)}
         emailVerified={emailVerified}
-        userName={profile?.displayName || user?.displayName || undefined}
+        userName={profile?.displayName || userDisplayName || undefined}
         onRequireAuth={() => openAuth('login')}
         onClose={() => setUpgradeModalOpen(false)}
       />

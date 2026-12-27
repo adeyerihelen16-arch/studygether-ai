@@ -2,10 +2,25 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  // Expose ONLY the two public Supabase client variables (URL & anon key)
+  // even when deployments supply SUPABASE_URL / SUPABASE_ANON_KEY without the VITE_ prefix.
+  // Never expose service role keys, Flutterwave keys, or Gemini keys to the browser.
+  const publicSupabaseUrl = env.VITE_SUPABASE_URL || env.SUPABASE_URL || '';
+  const publicSupabaseAnonKey = env.VITE_SUPABASE_ANON_KEY || env.SUPABASE_ANON_KEY || '';
+  const publicSiteUrl = env.VITE_SITE_URL || env.SITE_URL || '';
+  const publicApiBaseUrl = env.VITE_API_BASE_URL || '';
+
   return {
+    define: {
+      __SG_SUPABASE_URL__: JSON.stringify(publicSupabaseUrl),
+      __SG_SUPABASE_ANON_KEY__: JSON.stringify(publicSupabaseAnonKey),
+      __SG_SITE_URL__: JSON.stringify(publicSiteUrl),
+      __SG_API_BASE_URL__: JSON.stringify(publicApiBaseUrl),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -28,10 +43,8 @@ export default defineConfig(() => {
         },
       },
     ],
-    // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
-    // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
-      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
+      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react', '@supabase/supabase-js'],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],
@@ -40,10 +53,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

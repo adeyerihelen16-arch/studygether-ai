@@ -15,6 +15,7 @@ import {
 import {
   daysUntil,
   RETENTION_DAYS,
+  timestampToMillis,
   type AppView,
   type ExamPlan,
   type FlashcardDeck,
@@ -22,6 +23,7 @@ import {
   type Quiz,
   type StudyNote,
   type SubscriptionStatus,
+  type TimestampValue,
   type UserProfile,
 } from '../types/study';
 import { formatBillingDate } from './UpgradeModal';
@@ -101,8 +103,8 @@ export function DashboardView({
     kind: 'Note' | 'Quiz' | 'Flashcards' | 'Exam Plan' | 'Homework';
     title: string;
     subtitle: string;
-    createdAt?: any;
-    expiresAt?: any;
+    createdAt?: TimestampValue;
+    expiresAt?: TimestampValue;
     sortMs: number;
     onOpen: () => void;
   };
@@ -115,7 +117,7 @@ export function DashboardView({
       subtitle: `${n.subject} · ${n.keyPoints.length} key points`,
       createdAt: n.createdAt,
       expiresAt: n.expiresAt,
-      sortMs: (n.updatedAt as any)?.toMillis?.() ?? (n.createdAt as any)?.toMillis?.() ?? 0,
+      sortMs: timestampToMillis(n.updatedAt) ?? timestampToMillis(n.createdAt) ?? 0,
       onOpen: () => onOpenNote(n),
     })),
     ...quizzes.map((q) => ({
@@ -127,7 +129,7 @@ export function DashboardView({
         : `${q.subject} · ${q.questionsCount} questions`,
       createdAt: q.createdAt,
       expiresAt: q.expiresAt,
-      sortMs: (q.updatedAt as any)?.toMillis?.() ?? (q.createdAt as any)?.toMillis?.() ?? 0,
+      sortMs: timestampToMillis(q.updatedAt) ?? timestampToMillis(q.createdAt) ?? 0,
       onOpen: () => onOpenQuiz(q),
     })),
     ...decks.map((d) => ({
@@ -137,7 +139,7 @@ export function DashboardView({
       subtitle: `${d.subject} · ${d.masteredCount}/${d.cardsCount} mastered`,
       createdAt: d.createdAt,
       expiresAt: d.expiresAt,
-      sortMs: (d.updatedAt as any)?.toMillis?.() ?? (d.createdAt as any)?.toMillis?.() ?? 0,
+      sortMs: timestampToMillis(d.updatedAt) ?? timestampToMillis(d.createdAt) ?? 0,
       onOpen: () => onOpenDeck(d),
     })),
     ...examPlans.map((p) => ({
@@ -147,7 +149,7 @@ export function DashboardView({
       subtitle: `${p.subject} · ${p.completedTasks}/${p.totalTasks} tasks done`,
       createdAt: p.createdAt,
       expiresAt: p.expiresAt,
-      sortMs: (p.updatedAt as any)?.toMillis?.() ?? (p.createdAt as any)?.toMillis?.() ?? 0,
+      sortMs: timestampToMillis(p.updatedAt) ?? timestampToMillis(p.createdAt) ?? 0,
       onOpen: () => onOpenExam(p),
     })),
     ...homework.map((h) => ({
@@ -157,7 +159,7 @@ export function DashboardView({
       subtitle: `${h.subject} · ${h.mode}`,
       createdAt: h.createdAt,
       expiresAt: h.expiresAt,
-      sortMs: (h.updatedAt as any)?.toMillis?.() ?? (h.createdAt as any)?.toMillis?.() ?? 0,
+      sortMs: timestampToMillis(h.updatedAt) ?? timestampToMillis(h.createdAt) ?? 0,
       onOpen: () => onOpenHomework(h),
     })),
   ]

@@ -1,18 +1,4 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { getSupabaseClient } from './supabase';
 import {
   LIMITS,
   RETENTION_MS,
@@ -35,47 +21,129 @@ function clampStr(v: string, max: number): string {
   return (v || '').trim().slice(0, max);
 }
 
-function toMillisSafe(val: any): number {
-  if (!val) return 0;
-  if (typeof val.toMillis === 'function') return val.toMillis();
-  if (val instanceof Date) return val.getTime();
-  if (typeof val.seconds === 'number') return val.seconds * 1000;
-  if (typeof val === 'number') return val;
-  return 0;
-}
-
-function sortByUpdatedDesc<T extends { updatedAt?: any; createdAt?: any }>(items: T[]): T[] {
-  return [...items].sort((a, b) => {
-    const tA = toMillisSafe(a.updatedAt) || toMillisSafe(a.createdAt);
-    const tB = toMillisSafe(b.updatedAt) || toMillisSafe(b.createdAt);
-    return tB - tA;
-  });
-}
-
-async function ensureFreshToken(): Promise<void> {
-  if (auth.currentUser) {
-    await auth.currentUser.getIdToken().catch(() => {});
-  }
-}
-
-function buildExpiresAtTimestamp(serverNowMs?: number): Timestamp {
+function buildExpiresAtIso(serverNowMs?: number): string {
   const baseMs =
     typeof serverNowMs === 'number' && Number.isFinite(serverNowMs) && serverNowMs > 0
       ? serverNowMs
       : Date.now();
-  return Timestamp.fromMillis(baseMs + RETENTION_MS);
+  return new Date(baseMs + RETENTION_MS).toISOString();
+}
+
+function mapProfileRow(row: any): UserProfile {
+  return {
+    ownerId: String(row.id),
+    displayName: String(row.display_name || 'Student'),
+    email: String(row.email || ''),
+    schoolLevel: (row.school_level || 'University') as SchoolLevel,
+    goal: String(row.goal || ''),
+    role: row.role === 'admin' ? 'admin' : 'student',
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+function mapNoteRow(row: any): StudyNote {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    title: String(row.title || 'Untitled Note'),
+    subject: String(row.subject || 'General'),
+    level: String(row.level || 'University'),
+    summary: String(row.summary || ''),
+    content: String(row.content || ''),
+    keyPoints: Array.isArray(row.key_points) ? row.key_points.map(String) : [],
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+    expiresAt: row.expires_at || null,
+  };
+}
+
+function mapQuizRow(row: any): Quiz {
+  const questions = Array.isArray(row.questions) ? (row.questions as QuizQuestion[]) : [];
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    title: String(row.title || 'Practice Quiz'),
+    subject: String(row.subject || 'General'),
+    difficulty: (row.difficulty || 'Medium') as DifficultyLevel,
+    questionsCount: Number(row.questions_count ?? questions.length) || 0,
+    questions,
+    lastScore: Number(row.last_score || 0),
+    bestScore: Number(row.best_score || 0),
+    attempts: Number(row.attempts || 0),
+    completed: Boolean(row.completed),
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+    expiresAt: row.expires_at || null,
+  };
+}
+
+function mapDeckRow(row: any): FlashcardDeck {
+  const cards = Array.isArray(row.cards) ? (row.cards as Flashcard[]) : [];
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    title: String(row.title || 'Flashcard Deck'),
+    subject: String(row.subject || 'General'),
+    cardsCount: Number(row.cards_count ?? cards.length) || 0,
+    masteredCount: Number(row.mastered_count ?? cards.filter((c) => c.mastered).length) || 0,
+    cards,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+    expiresAt: row.expires_at || null,
+  };
+}
+
+function mapExamPlanRow(row: any): ExamPlan {
+  const tasks = Array.isArray(row.tasks) ? (row.tasks as ExamTask[]) : [];
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    examTitle: String(row.exam_title || 'Exam Plan'),
+    subject: String(row.subject || 'General'),
+    examDate: String(row.exam_date || ''),
+    hoursPerDay: Number(row.hours_per_day || 2),
+    overview: String(row.overview || ''),
+    strategyTips: Array.isArray(row.strategy_tips) ? row.strategy_tips.map(String) : [],
+    tasks,
+    completedTasks: Number(row.completed_tasks ?? tasks.filter((t) => t.done).length) || 0,
+    totalTasks: Number(row.total_tasks ?? tasks.length) || 0,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+    expiresAt: row.expires_at || null,
+  };
+}
+
+function mapHomeworkRow(row: any): HomeworkSession {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    question: String(row.question || ''),
+    subject: String(row.subject || 'General'),
+    level: String(row.level || 'High School'),
+    mode: (row.mode || 'Step-by-step') as HomeworkMode,
+    summary: String(row.summary || ''),
+    solution: String(row.solution || ''),
+    steps: Array.isArray(row.steps) ? row.steps.map(String) : [],
+    finalAnswer: String(row.final_answer || ''),
+    studyTip: String(row.study_tip || ''),
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+    expiresAt: row.expires_at || null,
+  };
 }
 
 // --- Profile ---
 export async function getUserProfile(uid: string): Promise<UserProfile | null> {
-  const path = `users/${uid}`;
-  try {
-    await ensureFreshToken();
-    const snap = await getDoc(doc(db, 'users', uid));
-    return snap.exists() ? (snap.data() as UserProfile) : null;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
-  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('id, display_name, email, school_level, goal, role, created_at, updated_at')
+    .eq('id', uid)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data ? mapProfileRow(data) : null;
 }
 
 export async function ensureUserProfile(
@@ -83,77 +151,63 @@ export async function ensureUserProfile(
   displayName: string,
   email: string
 ): Promise<UserProfile> {
-  const path = `users/${uid}`;
-  const ref = doc(db, 'users', uid);
-  await ensureFreshToken();
-
-  let existingSnap;
-  try {
-    existingSnap = await getDoc(ref);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
+  const existing = await getUserProfile(uid);
+  if (existing) {
+    return existing;
   }
 
-  if (existingSnap.exists()) {
-    return existingSnap.data() as UserProfile;
-  }
+  const supabase = getSupabaseClient();
+  const cleanName = clampStr(displayName || 'Student', LIMITS.displayNameMax) || 'Student';
+  const cleanEmail = clampStr(email || '', 160).toLowerCase();
 
-  const tokenEmail = auth.currentUser?.email || email || '';
-  const profile: UserProfile = {
-    ownerId: uid,
-    displayName: clampStr(displayName || 'Student', LIMITS.displayNameMax) || 'Student',
-    email: clampStr(tokenEmail, 160),
-    schoolLevel: 'University',
-    goal: 'Build consistent study habits and ace upcoming exams.',
-  };
+  const { data, error } = await supabase
+    .from('profiles')
+    .upsert(
+      {
+        id: uid,
+        display_name: cleanName,
+        email: cleanEmail,
+        school_level: 'University',
+        goal: 'Build consistent study habits and ace upcoming exams.',
+      },
+      { onConflict: 'id' }
+    )
+    .select('id, display_name, email, school_level, goal, role, created_at, updated_at')
+    .single();
 
-  try {
-    await setDoc(ref, {
-      ...profile,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return profile;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+  if (error) throw error;
+  return mapProfileRow(data);
 }
 
 export async function updateUserProfile(
   uid: string,
   updates: { displayName: string; schoolLevel: SchoolLevel; goal: string }
 ): Promise<void> {
-  const path = `users/${uid}`;
-  try {
-    await ensureFreshToken();
-    await updateDoc(doc(db, 'users', uid), {
-      displayName: clampStr(updates.displayName, LIMITS.displayNameMax) || 'Student',
-      schoolLevel: updates.schoolLevel,
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('profiles')
+    .update({
+      display_name: clampStr(updates.displayName, LIMITS.displayNameMax) || 'Student',
+      school_level: updates.schoolLevel,
       goal: clampStr(updates.goal, LIMITS.goalMax),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+    })
+    .eq('id', uid);
+
+  if (error) throw error;
 }
 
 // --- Study Notes ---
 export async function fetchNotes(uid: string): Promise<StudyNote[]> {
-  const path = `users/${uid}/notes`;
-  try {
-    await ensureFreshToken();
-    const q = query(
-      collection(db, 'users', uid, 'notes'),
-      where('ownerId', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return sortByUpdatedDesc(
-      snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudyNote, 'id'>) }))
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('study_notes')
+    .select('id, owner_id, title, subject, level, summary, content, key_points, created_at, updated_at, expires_at')
+    .eq('owner_id', uid)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+
+  if (error) throw error;
+  return (data || []).map(mapNoteRow);
 }
 
 export async function saveNote(
@@ -168,8 +222,8 @@ export async function saveNote(
   },
   serverNowMs?: number
 ): Promise<StudyNote> {
+  const supabase = getSupabaseClient();
   const noteId = sanitizeId();
-  const path = `users/${uid}/notes/${noteId}`;
   const cleanTitle = clampStr(note.title, LIMITS.titleMax) || 'Untitled Note';
   const cleanSubject = clampStr(note.subject, LIMITS.subjectMax) || 'General';
   const cleanLevel = clampStr(note.level, LIMITS.levelMax) || 'University';
@@ -180,71 +234,51 @@ export async function saveNote(
     .slice(0, LIMITS.keyPointsMax)
     .map((k) => clampStr(k, 350))
     .filter(Boolean);
-  const expiresAt = buildExpiresAtTimestamp(serverNowMs);
+  const expiresAtIso = buildExpiresAtIso(serverNowMs);
 
-  try {
-    await ensureFreshToken();
-    await setDoc(doc(db, 'users', uid, 'notes', noteId), {
-      ownerId: uid,
-      title: cleanTitle,
-      subject: cleanSubject,
-      level: cleanLevel,
-      summary: cleanSummary,
-      content: cleanContent,
-      keyPoints: cleanKeyPoints,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      expiresAt,
-    });
-    const savedSnap = await getDoc(doc(db, 'users', uid, 'notes', noteId));
-    if (savedSnap.exists()) {
-      return { id: savedSnap.id, ...(savedSnap.data() as Omit<StudyNote, 'id'>) };
-    }
-    return {
+  const { data, error } = await supabase
+    .from('study_notes')
+    .insert({
       id: noteId,
-      ownerId: uid,
+      owner_id: uid,
       title: cleanTitle,
       subject: cleanSubject,
       level: cleanLevel,
       summary: cleanSummary,
       content: cleanContent,
-      keyPoints: cleanKeyPoints,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      expiresAt,
-    };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+      key_points: cleanKeyPoints,
+      expires_at: expiresAtIso,
+    })
+    .select('id, owner_id, title, subject, level, summary, content, key_points, created_at, updated_at, expires_at')
+    .single();
+
+  if (error) throw error;
+  return mapNoteRow(data);
 }
 
 export async function deleteNote(uid: string, noteId: string): Promise<void> {
-  const path = `users/${uid}/notes/${noteId}`;
-  try {
-    await ensureFreshToken();
-    await deleteDoc(doc(db, 'users', uid, 'notes', noteId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('study_notes')
+    .delete()
+    .eq('id', noteId)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }
 
 // --- Quizzes ---
 export async function fetchQuizzes(uid: string): Promise<Quiz[]> {
-  const path = `users/${uid}/quizzes`;
-  try {
-    await ensureFreshToken();
-    const q = query(
-      collection(db, 'users', uid, 'quizzes'),
-      where('ownerId', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return sortByUpdatedDesc(
-      snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Quiz, 'id'>) }))
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('quizzes')
+    .select('id, owner_id, title, subject, difficulty, questions_count, questions, last_score, best_score, attempts, completed, created_at, updated_at, expires_at')
+    .eq('owner_id', uid)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+
+  if (error) throw error;
+  return (data || []).map(mapQuizRow);
 }
 
 export async function saveQuiz(
@@ -258,32 +292,29 @@ export async function saveQuiz(
   },
   serverNowMs?: number
 ): Promise<string> {
+  const supabase = getSupabaseClient();
   const quizId = sanitizeId();
-  const path = `users/${uid}/quizzes/${quizId}`;
   const safeQuestions = quiz.questions.slice(0, LIMITS.quizQuestionsMax);
   const hasScore = typeof quiz.initialScore === 'number';
   const score = hasScore ? Math.min(100, Math.max(0, Math.round(quiz.initialScore!))) : 0;
-  try {
-    await ensureFreshToken();
-    await setDoc(doc(db, 'users', uid, 'quizzes', quizId), {
-      ownerId: uid,
-      title: clampStr(quiz.title, LIMITS.titleMax) || 'Practice Quiz',
-      subject: clampStr(quiz.subject, LIMITS.subjectMax) || 'General',
-      difficulty: quiz.difficulty,
-      questionsCount: safeQuestions.length,
-      questions: safeQuestions,
-      lastScore: score,
-      bestScore: score,
-      attempts: hasScore ? 1 : 0,
-      completed: hasScore,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      expiresAt: buildExpiresAtTimestamp(serverNowMs),
-    });
-    return quizId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+
+  const { error } = await supabase.from('quizzes').insert({
+    id: quizId,
+    owner_id: uid,
+    title: clampStr(quiz.title, LIMITS.titleMax) || 'Practice Quiz',
+    subject: clampStr(quiz.subject, LIMITS.subjectMax) || 'General',
+    difficulty: quiz.difficulty,
+    questions_count: safeQuestions.length,
+    questions: safeQuestions,
+    last_score: score,
+    best_score: score,
+    attempts: hasScore ? 1 : 0,
+    completed: hasScore,
+    expires_at: buildExpiresAtIso(serverNowMs),
+  });
+
+  if (error) throw error;
+  return quizId;
 }
 
 export async function recordQuizAttempt(
@@ -291,49 +322,45 @@ export async function recordQuizAttempt(
   quiz: Quiz,
   scorePct: number
 ): Promise<void> {
-  const path = `users/${uid}/quizzes/${quiz.id}`;
+  const supabase = getSupabaseClient();
   const cleanScore = Math.min(100, Math.max(0, Math.round(scorePct)));
-  try {
-    await ensureFreshToken();
-    await updateDoc(doc(db, 'users', uid, 'quizzes', quiz.id), {
-      lastScore: cleanScore,
-      bestScore: Math.max(quiz.bestScore || 0, cleanScore),
+  const { error } = await supabase
+    .from('quizzes')
+    .update({
+      last_score: cleanScore,
+      best_score: Math.max(quiz.bestScore || 0, cleanScore),
       attempts: Math.min(10000, (quiz.attempts || 0) + 1),
       completed: true,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+    })
+    .eq('id', quiz.id)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }
 
 export async function deleteQuiz(uid: string, quizId: string): Promise<void> {
-  const path = `users/${uid}/quizzes/${quizId}`;
-  try {
-    await ensureFreshToken();
-    await deleteDoc(doc(db, 'users', uid, 'quizzes', quizId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('quizzes')
+    .delete()
+    .eq('id', quizId)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }
 
 // --- Flashcard Decks ---
 export async function fetchDecks(uid: string): Promise<FlashcardDeck[]> {
-  const path = `users/${uid}/decks`;
-  try {
-    await ensureFreshToken();
-    const q = query(
-      collection(db, 'users', uid, 'decks'),
-      where('ownerId', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return sortByUpdatedDesc(
-      snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FlashcardDeck, 'id'>) }))
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('flashcard_decks')
+    .select('id, owner_id, title, subject, cards_count, mastered_count, cards, created_at, updated_at, expires_at')
+    .eq('owner_id', uid)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+
+  if (error) throw error;
+  return (data || []).map(mapDeckRow);
 }
 
 export async function saveDeck(
@@ -341,27 +368,24 @@ export async function saveDeck(
   deck: { title: string; subject: string; cards: Flashcard[] },
   serverNowMs?: number
 ): Promise<string> {
+  const supabase = getSupabaseClient();
   const deckId = sanitizeId();
-  const path = `users/${uid}/decks/${deckId}`;
   const safeCards = deck.cards.slice(0, LIMITS.flashcardsMax);
   const masteredCount = safeCards.filter((c) => c.mastered).length;
-  try {
-    await ensureFreshToken();
-    await setDoc(doc(db, 'users', uid, 'decks', deckId), {
-      ownerId: uid,
-      title: clampStr(deck.title, LIMITS.titleMax) || 'Flashcard Deck',
-      subject: clampStr(deck.subject, LIMITS.subjectMax) || 'General',
-      cardsCount: safeCards.length,
-      masteredCount,
-      cards: safeCards,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      expiresAt: buildExpiresAtTimestamp(serverNowMs),
-    });
-    return deckId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+
+  const { error } = await supabase.from('flashcard_decks').insert({
+    id: deckId,
+    owner_id: uid,
+    title: clampStr(deck.title, LIMITS.titleMax) || 'Flashcard Deck',
+    subject: clampStr(deck.subject, LIMITS.subjectMax) || 'General',
+    cards_count: safeCards.length,
+    mastered_count: masteredCount,
+    cards: safeCards,
+    expires_at: buildExpiresAtIso(serverNowMs),
+  });
+
+  if (error) throw error;
+  return deckId;
 }
 
 export async function updateDeckCards(
@@ -369,49 +393,45 @@ export async function updateDeckCards(
   deckId: string,
   cards: Flashcard[]
 ): Promise<void> {
-  const path = `users/${uid}/decks/${deckId}`;
+  const supabase = getSupabaseClient();
   const safeCards = cards.slice(0, LIMITS.flashcardsMax);
   const masteredCount = safeCards.filter((c) => c.mastered).length;
-  try {
-    await ensureFreshToken();
-    await updateDoc(doc(db, 'users', uid, 'decks', deckId), {
+  const { error } = await supabase
+    .from('flashcard_decks')
+    .update({
       cards: safeCards,
-      cardsCount: safeCards.length,
-      masteredCount,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+      cards_count: safeCards.length,
+      mastered_count: masteredCount,
+    })
+    .eq('id', deckId)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }
 
 export async function deleteDeck(uid: string, deckId: string): Promise<void> {
-  const path = `users/${uid}/decks/${deckId}`;
-  try {
-    await ensureFreshToken();
-    await deleteDoc(doc(db, 'users', uid, 'decks', deckId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('flashcard_decks')
+    .delete()
+    .eq('id', deckId)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }
 
 // --- Exam Plans ---
 export async function fetchExamPlans(uid: string): Promise<ExamPlan[]> {
-  const path = `users/${uid}/examPlans`;
-  try {
-    await ensureFreshToken();
-    const q = query(
-      collection(db, 'users', uid, 'examPlans'),
-      where('ownerId', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return sortByUpdatedDesc(
-      snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamPlan, 'id'>) }))
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('exam_plans')
+    .select('id, owner_id, exam_title, subject, exam_date, hours_per_day, overview, strategy_tips, tasks, completed_tasks, total_tasks, created_at, updated_at, expires_at')
+    .eq('owner_id', uid)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+
+  if (error) throw error;
+  return (data || []).map(mapExamPlanRow);
 }
 
 export async function saveExamPlan(
@@ -427,31 +447,28 @@ export async function saveExamPlan(
   },
   serverNowMs?: number
 ): Promise<string> {
+  const supabase = getSupabaseClient();
   const planId = sanitizeId();
-  const path = `users/${uid}/examPlans/${planId}`;
   const safeTasks = plan.tasks.slice(0, LIMITS.examTasksMax);
   const completedTasks = safeTasks.filter((t) => t.done).length;
-  try {
-    await ensureFreshToken();
-    await setDoc(doc(db, 'users', uid, 'examPlans', planId), {
-      ownerId: uid,
-      examTitle: clampStr(plan.examTitle, LIMITS.titleMax) || 'Exam Plan',
-      subject: clampStr(plan.subject, LIMITS.subjectMax) || 'General',
-      examDate: plan.examDate,
-      hoursPerDay: Math.min(16, Math.max(0.5, Number(plan.hoursPerDay) || 2)),
-      overview: clampStr(plan.overview, LIMITS.examOverviewMax),
-      strategyTips: plan.strategyTips.slice(0, LIMITS.examTipsMax).map((s) => clampStr(s, 300)),
-      tasks: safeTasks,
-      completedTasks,
-      totalTasks: safeTasks.length,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      expiresAt: buildExpiresAtTimestamp(serverNowMs),
-    });
-    return planId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+
+  const { error } = await supabase.from('exam_plans').insert({
+    id: planId,
+    owner_id: uid,
+    exam_title: clampStr(plan.examTitle, LIMITS.titleMax) || 'Exam Plan',
+    subject: clampStr(plan.subject, LIMITS.subjectMax) || 'General',
+    exam_date: plan.examDate,
+    hours_per_day: Math.min(16, Math.max(0.5, Number(plan.hoursPerDay) || 2)),
+    overview: clampStr(plan.overview, LIMITS.examOverviewMax),
+    strategy_tips: plan.strategyTips.slice(0, LIMITS.examTipsMax).map((s) => clampStr(s, 300)),
+    tasks: safeTasks,
+    completed_tasks: completedTasks,
+    total_tasks: safeTasks.length,
+    expires_at: buildExpiresAtIso(serverNowMs),
+  });
+
+  if (error) throw error;
+  return planId;
 }
 
 export async function updateExamTasks(
@@ -459,49 +476,45 @@ export async function updateExamTasks(
   planId: string,
   tasks: ExamTask[]
 ): Promise<void> {
-  const path = `users/${uid}/examPlans/${planId}`;
+  const supabase = getSupabaseClient();
   const safeTasks = tasks.slice(0, LIMITS.examTasksMax);
   const completedTasks = safeTasks.filter((t) => t.done).length;
-  try {
-    await ensureFreshToken();
-    await updateDoc(doc(db, 'users', uid, 'examPlans', planId), {
+  const { error } = await supabase
+    .from('exam_plans')
+    .update({
       tasks: safeTasks,
-      completedTasks,
-      totalTasks: safeTasks.length,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+      completed_tasks: completedTasks,
+      total_tasks: safeTasks.length,
+    })
+    .eq('id', planId)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }
 
 export async function deleteExamPlan(uid: string, planId: string): Promise<void> {
-  const path = `users/${uid}/examPlans/${planId}`;
-  try {
-    await ensureFreshToken();
-    await deleteDoc(doc(db, 'users', uid, 'examPlans', planId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('exam_plans')
+    .delete()
+    .eq('id', planId)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }
 
 // --- Homework Sessions ---
 export async function fetchHomeworkSessions(uid: string): Promise<HomeworkSession[]> {
-  const path = `users/${uid}/homework`;
-  try {
-    await ensureFreshToken();
-    const q = query(
-      collection(db, 'users', uid, 'homework'),
-      where('ownerId', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return sortByUpdatedDesc(
-      snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<HomeworkSession, 'id'>) }))
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('homework_sessions')
+    .select('id, owner_id, question, subject, level, mode, summary, solution, steps, final_answer, study_tip, created_at, updated_at, expires_at')
+    .eq('owner_id', uid)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+
+  if (error) throw error;
+  return (data || []).map(mapHomeworkRow);
 }
 
 export async function saveHomeworkSession(
@@ -519,41 +532,39 @@ export async function saveHomeworkSession(
   },
   serverNowMs?: number
 ): Promise<string> {
+  const supabase = getSupabaseClient();
   const sessionId = sanitizeId();
-  const path = `users/${uid}/homework/${sessionId}`;
   const cleanSummary = clampStr(session.summary, LIMITS.summaryMax);
   const cleanQuestion = clampStr(session.question, LIMITS.questionMax) || 'Image homework question';
   const cleanSolution =
     clampStr(session.solution, LIMITS.solutionMax) || cleanSummary || cleanQuestion;
-  try {
-    await ensureFreshToken();
-    await setDoc(doc(db, 'users', uid, 'homework', sessionId), {
-      ownerId: uid,
-      question: cleanQuestion,
-      subject: clampStr(session.subject, LIMITS.subjectMax) || 'General',
-      level: clampStr(session.level, LIMITS.levelMax) || 'High School',
-      mode: session.mode,
-      summary: cleanSummary,
-      solution: cleanSolution,
-      steps: session.steps.slice(0, LIMITS.stepsMax).map((s) => clampStr(s, 600)).filter(Boolean),
-      finalAnswer: clampStr(session.finalAnswer, LIMITS.finalAnswerMax),
-      studyTip: clampStr(session.studyTip, LIMITS.studyTipMax),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      expiresAt: buildExpiresAtTimestamp(serverNowMs),
-    });
-    return sessionId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-  }
+
+  const { error } = await supabase.from('homework_sessions').insert({
+    id: sessionId,
+    owner_id: uid,
+    question: cleanQuestion,
+    subject: clampStr(session.subject, LIMITS.subjectMax) || 'General',
+    level: clampStr(session.level, LIMITS.levelMax) || 'High School',
+    mode: session.mode,
+    summary: cleanSummary,
+    solution: cleanSolution,
+    steps: session.steps.slice(0, LIMITS.stepsMax).map((s) => clampStr(s, 600)).filter(Boolean),
+    final_answer: clampStr(session.finalAnswer, LIMITS.finalAnswerMax),
+    study_tip: clampStr(session.studyTip, LIMITS.studyTipMax),
+    expires_at: buildExpiresAtIso(serverNowMs),
+  });
+
+  if (error) throw error;
+  return sessionId;
 }
 
 export async function deleteHomeworkSession(uid: string, sessionId: string): Promise<void> {
-  const path = `users/${uid}/homework/${sessionId}`;
-  try {
-    await ensureFreshToken();
-    await deleteDoc(doc(db, 'users', uid, 'homework', sessionId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('homework_sessions')
+    .delete()
+    .eq('id', sessionId)
+    .eq('owner_id', uid);
+
+  if (error) throw error;
 }

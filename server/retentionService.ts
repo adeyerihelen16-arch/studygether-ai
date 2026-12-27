@@ -1,12 +1,26 @@
 import fs from 'fs';
 import path from 'path';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  createUserScopedSupabaseClient,
+  getServiceRoleSupabaseClient,
+  getSupabaseConfigStatus,
+} from './supabaseAdmin.ts';
 
 export const RETENTION_DAYS = 5;
 export const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
 export const SCHEDULER_INTERVAL_MS = 15 * 60 * 1000;
 
-// Strictly limited to AI-generated / saved study material collections.
-// Never includes user profiles ('users/{uid}'), Auth accounts, or subscription/usage records.
+// Strictly limited to AI-generated / saved study material tables.
+// Never includes auth.users, profiles, subscriptions, or payments.
+export const RETENTION_TABLES = [
+  { key: 'notes', table: 'study_notes' },
+  { key: 'quizzes', table: 'quizzes' },
+  { key: 'decks', table: 'flashcard_decks' },
+  { key: 'examPlans', table: 'exam_plans' },
+  { key: 'homework', table: 'homework_sessions' },
+] as const;
+
 export const RETENTION_COLLECTIONS = [
   'notes',
   'quizzes',
@@ -17,27 +31,12 @@ export const RETENTION_COLLECTIONS = [
 
 export type RetentionCollection = (typeof RETENTION_COLLECTIONS)[number];
 
-interface FirebaseConfigFile {
-  projectId?: string;
-  firestoreDatabaseId?: string;
-}
-
-const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-const firebaseConfig: FirebaseConfigFile = fs.existsSync(configPath)
-  ? (JSON.parse(fs.readFileSync(configPath, 'utf8')) as FirebaseConfigFile)
-  : {};
-
-const PROJECT_ID = firebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID || '';
-const DATABASE_ID =
-  firebaseConfig.firestoreDatabaseId || process.env.FIRESTORE_DATABASE_ID || '(default)';
-
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DEFAULT_STATE_FILE = path.join(DATA_DIR, 'retention-status.json');
-
-const UID_PATTERN = /^[a-zA-Z0-9_\-]{1,128}$/;
+const UUID_OR_UID_PATTERN = /^[a-zA-Z0-9_\-]{6,128}$/;
 
 interface TrackedRetentionEntry {
-  key: string; // `${uid}/${collection}/${docId}`
+  key: string;
   uid: string;
   collection: RetentionCollection;
   expiresAtMs: number;
@@ -45,10 +44,9 @@ interface TrackedRetentionEntry {
 }
 
 interface RetentionStateFile {
-  version: 1;
+  version: 2;
   lastScheduledRunAt: string | null;
   totalPurged: number;
-  expiredAwaitingTokenCleanup: number;
   trackedItems: Record<string, TrackedRetentionEntry>;
 }
 
@@ -84,16 +82,6 @@ export interface RetentionStatusResponse {
   yourTrackedActiveCount: number;
 }
 
-interface FirestoreRestDoc {
-  name?: string;
-  fields?: Record<string, { timestampValue?: string } | undefined>;
-}
-
-interface FirestoreRestListResponse {
-  documents?: FirestoreRestDoc[];
-  nextPageToken?: string;
-}
-
 function emptyDeletedCounts(): Record<RetentionCollection, number> {
   return {
     notes: 0,
@@ -106,10 +94,9 @@ function emptyDeletedCounts(): Record<RetentionCollection, number> {
 
 function defaultState(): RetentionStateFile {
   return {
-    version: 1,
+    version: 2,
     lastScheduledRunAt: null,
     totalPurged: 0,
-    expiredAwaitingTokenCleanup: 0,
     trackedItems: {},
   };
 }
@@ -126,13 +113,11 @@ function readState(stateFile: string): RetentionStateFile {
   try {
     const raw = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as Partial<RetentionStateFile>;
     return {
-      version: 1,
+      version: 2,
       lastScheduledRunAt: typeof raw.lastScheduledRunAt === 'string' ? raw.lastScheduledRunAt : null,
-      totalPurged: typeof raw.totalPurged === 'number' && Number.isFinite(raw.totalPurged) ? raw.totalPurged : 0,
-      expiredAwaitingTokenCleanup:
-        typeof raw.expiredAwaitingTokenCleanup === 'number' &&
-        Number.isFinite(raw.expiredAwaitingTokenCleanup)
-          ? raw.expiredAwaitingTokenCleanup
+      totalPurged:
+        typeof raw.totalPurged === 'number' && Number.isFinite(raw.totalPurged)
+          ? raw.totalPurged
           : 0,
       trackedItems:
         raw.trackedItems && typeof raw.trackedItems === 'object' ? raw.trackedItems : {},
@@ -156,18 +141,12 @@ function withStateLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-function parseTimestampMs(raw?: string): number | null {
+function parseTimestampMs(raw?: string | null): number | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-/**
- * Pure deterministic retention check based strictly on server time.
- * - Uses explicit `expiresAtMs` when available.
- * - Falls back to `createdAtMs + 5 days` for legacy records created before `expiresAt` existed.
- * - Marks expired at exactly 5 days (`serverNowMs >= effectiveExpiresAtMs`).
- */
 export function evaluateItemExpiration(
   createdAtMs: number | null | undefined,
   expiresAtMs: number | null | undefined,
@@ -211,144 +190,106 @@ export function evaluateItemExpiration(
 
 export interface PurgeOptions {
   nowMs?: number;
-  fetchImpl?: typeof fetch;
   stateFile?: string;
-  projectId?: string;
-  databaseId?: string;
+  supabaseClient?: SupabaseClient;
 }
 
 /**
- * Purges expired saved study material documents for the verified authenticated student.
- * Strictly scopes all reads and deletes to `/users/{uid}/{studyCollection}/*` using the
- * caller's verified Firebase ID token, and refuses any document path outside that scope.
+ * Purges expired saved study material rows strictly for the verified authenticated student
+ * in Supabase PostgreSQL using caller-scoped JWT (enforcing RLS) + explicit owner_id filter.
  */
 export async function purgeExpiredUserDocuments(
   uid: string,
-  idToken: string,
+  accessToken: string,
   options: PurgeOptions = {}
 ): Promise<PurgeResult> {
-  if (!UID_PATTERN.test(uid)) {
+  if (!UUID_OR_UID_PATTERN.test(uid)) {
     throw new Error('INVALID_UID');
   }
-  if (!idToken || typeof idToken !== 'string') {
+  if (!accessToken || typeof accessToken !== 'string') {
     throw new Error('AUTH_MISSING');
   }
 
   const nowMs = options.nowMs ?? Date.now();
-  const fetchFn = options.fetchImpl ?? fetch;
+  const nowIso = new Date(nowMs).toISOString();
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE;
-  const projectId = options.projectId ?? PROJECT_ID;
-  const databaseId = options.databaseId ?? DATABASE_ID;
-
-  if (!projectId) {
-    throw new Error('FIREBASE_PROJECT_NOT_CONFIGURED');
-  }
 
   const deletedByCollection = emptyDeletedCounts();
   let deletedCount = 0;
   let retainedCount = 0;
-  let skippedInvalidPath = 0;
+  const skippedInvalidPath = 0;
   const errors: string[] = [];
   const freshTrackedForUser: Record<string, TrackedRetentionEntry> = {};
 
-  const docRootPrefix = `projects/${projectId}/databases/${databaseId}/documents`;
-  const apiBase = 'https://firestore.googleapis.com/v1';
+  let client: SupabaseClient | null = options.supabaseClient ?? null;
+  if (!client) {
+    const status = getSupabaseConfigStatus();
+    if (!status.configured) {
+      return {
+        deletedCount: 0,
+        deletedByCollection,
+        retainedCount: 0,
+        skippedInvalidPath: 0,
+        errors: [],
+        retentionDays: RETENTION_DAYS,
+        retentionMs: RETENTION_MS,
+        serverNow: nowMs,
+      };
+    }
+    client = getServiceRoleSupabaseClient() ?? createUserScopedSupabaseClient(accessToken);
+  }
 
-  for (const col of RETENTION_COLLECTIONS) {
-    const allowedPrefix = `${docRootPrefix}/users/${uid}/${col}/`;
-    let pageToken: string | undefined;
-    let pages = 0;
+  for (const { key, table } of RETENTION_TABLES) {
+    // Delete expired rows belonging strictly to this user
+    const { data: deletedRows, error: delErr } = await client
+      .from(table)
+      .delete()
+      .eq('owner_id', uid)
+      .lte('expires_at', nowIso)
+      .select('id');
 
-    while (pages < 20) {
-      pages += 1;
-      const listUrl = new URL(`${apiBase}/${docRootPrefix}/users/${uid}/${col}`);
-      listUrl.searchParams.set('pageSize', '100');
-      if (pageToken) {
-        listUrl.searchParams.set('pageToken', pageToken);
-      }
+    if (delErr) {
+      errors.push(`delete_${key}_${delErr.code || 'err'}`);
+    } else if (Array.isArray(deletedRows)) {
+      deletedByCollection[key] += deletedRows.length;
+      deletedCount += deletedRows.length;
+    }
 
-      const listRes = await fetchFn(listUrl.toString(), {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-        },
-      });
+    // Track remaining active items for this user
+    const { data: activeRows, error: selErr } = await client
+      .from(table)
+      .select('id, created_at, expires_at')
+      .eq('owner_id', uid)
+      .gt('expires_at', nowIso)
+      .limit(200);
 
-      if (listRes.status === 404) {
-        break;
-      }
-      if (!listRes.ok) {
-        errors.push(`list_${col}_${listRes.status}`);
-        break;
-      }
-
-      const payload = (await listRes.json().catch(() => ({}))) as FirestoreRestListResponse;
-      const docs = Array.isArray(payload.documents) ? payload.documents : [];
-
-      for (const docItem of docs) {
-        const docName = typeof docItem.name === 'string' ? docItem.name : '';
-        // Cross-student & collection boundary guard: never delete anything outside users/{uid}/{col}/
-        if (!docName.startsWith(allowedPrefix)) {
-          skippedInvalidPath += 1;
-          continue;
-        }
-        const docId = docName.slice(allowedPrefix.length);
-        if (!docId || docId.includes('/')) {
-          skippedInvalidPath += 1;
-          continue;
-        }
-
-        const createdAtMs = parseTimestampMs(docItem.fields?.createdAt?.timestampValue);
-        const expiresAtMs = parseTimestampMs(docItem.fields?.expiresAt?.timestampValue);
-        const evaluation = evaluateItemExpiration(createdAtMs, expiresAtMs, nowMs);
-
-        if (!evaluation.hasValidTimestamp || evaluation.effectiveExpiresAtMs === null) {
-          retainedCount += 1;
-          continue;
-        }
-
-        const entryKey = `${uid}/${col}/${docId}`;
-
-        if (evaluation.isExpired) {
-          const delRes = await fetchFn(`${apiBase}/${docName}`, {
-            method: 'DELETE',
-            headers: {
-              Authorization: `Bearer ${idToken}`,
-            },
-          });
-          if (delRes.ok || delRes.status === 404) {
-            deletedCount += 1;
-            deletedByCollection[col] += 1;
-          } else {
-            errors.push(`delete_${col}_${delRes.status}`);
-          }
-        } else {
-          retainedCount += 1;
+    if (selErr) {
+      errors.push(`list_${key}_${selErr.code || 'err'}`);
+    } else if (Array.isArray(activeRows)) {
+      for (const row of activeRows) {
+        const expMs = parseTimestampMs(row.expires_at);
+        const crtMs = parseTimestampMs(row.created_at);
+        const evalRes = evaluateItemExpiration(crtMs, expMs, nowMs);
+        if (evalRes.hasValidTimestamp && evalRes.effectiveExpiresAtMs) {
+          const entryKey = `${uid}/${key}/${String(row.id)}`;
           freshTrackedForUser[entryKey] = {
             key: entryKey,
             uid,
-            collection: col,
-            expiresAtMs: evaluation.effectiveExpiresAtMs,
-            source: evaluation.source === 'expiresAt' ? 'expiresAt' : 'legacyCreatedAt',
+            collection: key,
+            expiresAtMs: evalRes.effectiveExpiresAtMs,
+            source: evalRes.source === 'expiresAt' ? 'expiresAt' : 'legacyCreatedAt',
           };
+          retainedCount += 1;
         }
       }
-
-      pageToken = typeof payload.nextPageToken === 'string' && payload.nextPageToken
-        ? payload.nextPageToken
-        : undefined;
-      if (!pageToken) break;
     }
   }
 
-  // Persist retention metadata atomically (never touches usage-store.json or user accounts)
   await withStateLock(async () => {
     const state = readState(stateFile);
     const nextTracked: Record<string, TrackedRetentionEntry> = {};
     for (const [k, v] of Object.entries(state.trackedItems)) {
-      if (v.uid !== uid) {
-        nextTracked[k] = v;
-      }
+      if (v.uid !== uid) nextTracked[k] = v;
     }
     for (const [k, v] of Object.entries(freshTrackedForUser)) {
       nextTracked[k] = v;
@@ -371,17 +312,30 @@ export async function purgeExpiredUserDocuments(
 }
 
 /**
- * Scheduled server-side sweep over tracked retention metadata.
- * Flags and clears expired entries from the backend retention index on a fixed interval.
- * Physical Firestore deletion happens both via the server-verified purge route (using the
- * owner's token) and Firestore server-clock rules / native TTL on `expiresAt`.
+ * Scheduled backend sweep.
+ * When SUPABASE_SERVICE_ROLE_KEY is configured, calls PostgreSQL RPC `purge_expired_study_content()`
+ * to physically delete expired study rows across all students (never touching profiles/accounts/billing).
  */
 export async function runScheduledRetentionSweep(
-  options: { nowMs?: number; stateFile?: string } = {}
+  options: { nowMs?: number; stateFile?: string; serviceClient?: SupabaseClient | null } = {}
 ): Promise<{ removedExpiredEntries: number; activeTrackedEntries: number; ranAt: string }> {
   const nowMs = options.nowMs ?? Date.now();
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE;
   const ranAt = new Date(nowMs).toISOString();
+
+  let dbPurged = 0;
+  const serviceClient =
+    options.serviceClient !== undefined ? options.serviceClient : getServiceRoleSupabaseClient();
+  if (serviceClient) {
+    try {
+      const { data, error } = await serviceClient.rpc('purge_expired_study_content');
+      if (!error && data && typeof (data as { total?: number }).total === 'number') {
+        dbPurged = (data as { total: number }).total;
+      }
+    } catch (err) {
+      console.error('Supabase scheduled purge_expired_study_content error:', err);
+    }
+  }
 
   return withStateLock(async () => {
     const state = readState(stateFile);
@@ -398,11 +352,11 @@ export async function runScheduledRetentionSweep(
 
     state.trackedItems = active;
     state.lastScheduledRunAt = ranAt;
-    state.expiredAwaitingTokenCleanup += removedExpiredEntries;
+    state.totalPurged += dbPurged;
     writeStateAtomic(stateFile, state);
 
     return {
-      removedExpiredEntries,
+      removedExpiredEntries: Math.max(removedExpiredEntries, dbPurged),
       activeTrackedEntries: Object.keys(active).length,
       ranAt,
     };
